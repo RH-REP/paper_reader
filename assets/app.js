@@ -379,7 +379,7 @@ function renderTranslation() {
   const msg = { done: `訳: ${Object.keys(S.paper.ja || {}).length} 文（Mac 内蔵の翻訳）`,
                 running: "",
                 need_install: `訳: 英語・日本語の翻訳データが Mac に入っていません。${t.error || ""}`,
-                unsupported: "訳: この Mac では英語→日本語の翻訳が使えません",
+                unsupported: t.reason === "os" ? `訳: ${t.error}` : "訳: この Mac では英語→日本語の翻訳が使えません",
                 error: `訳を作れませんでした: ${t.error || ""}`, none: "訳はまだありません" }[t.state] || "";
   span.textContent = msg;
   line.appendChild(t.state === "running" ? jobBar(t, "訳を作っています") : span);

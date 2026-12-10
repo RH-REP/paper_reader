@@ -8,7 +8,10 @@
 - 文（画面に出す原文 t）を CHUNK 文ずつ tools/mac_translate.swift に渡す。翻訳はこの Mac の中だけで行う
 - 英語・日本語の言語データが入っていなければ state = need_install（システム設定から入れて「作り直す」）
 - tools/mac_translate.swift は初回に swiftc で <このフォルダ>/.bin/mac_translate に作る（Xcode のコマンドラインツールが要る）
-- 環境変数 PAPER_READER_TRANSLATOR があれば、その実行ファイルを代わりに使う（テスト用）
+- 環境変数 PAPER_READER_TRANSLATOR があれば、その実行ファイルを代わりに使う（テスト用。Mac 以外でもこの口は使える。
+  入出力は tools/mac_translate.swift と同じ JSON）
+- Mac 以外（Windows など）では Apple の翻訳が無い。代わりの翻訳はまだ決めていないので、
+  PAPER_READER_TRANSLATOR が無ければ state = unsupported にして「この OS では和訳が使えない」と画面に出す
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -27,10 +31,25 @@ INSTALL_HINT = ("システム設定 → 一般 → 言語と地域 → 「翻訳
                 "「訳を作り直す」を押してください")
 
 
+UNSUPPORTED_OS = ("この OS では和訳が使えません（今の和訳は Mac 内蔵の翻訳だけに対応しています）。"
+                  "英文・読み上げ・単語帳はそのまま使えます")
+
+
+class TranslatorUnavailable(RuntimeError):
+    """この OS には訳す仕組みが無い（Mac 以外で、差し替えの PAPER_READER_TRANSLATOR も無い）。"""
+
+
+def current_platform() -> str:
+    """今の OS（sys.platform）。テストではこれを差し替えて OS を変える。"""
+    return sys.platform
+
+
 def translator() -> Path:
     env = os.environ.get("PAPER_READER_TRANSLATOR")
     if env:
         return Path(env)
+    if current_platform() != "darwin":
+        raise TranslatorUnavailable(UNSUPPORTED_OS)
     if not BINARY.exists() or BINARY.stat().st_mtime < SOURCE.stat().st_mtime:
         swiftc = shutil.which("swiftc")
         if not swiftc:
@@ -135,7 +154,7 @@ def call(exe: Path, texts: list[str]) -> dict:
 
 def _call(exe: Path, texts: list[str]) -> dict:
     r = subprocess.run([str(exe)], input=json.dumps({"source": "en", "target": "ja", "texts": texts}),
-                       capture_output=True, text=True, timeout=600)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
     try:
         return json.loads(r.stdout)
     except ValueError:
@@ -170,6 +189,8 @@ def generate(paper_dir: Path, paper: dict) -> dict:
             st["done"] = len(st["items"])
             _write(paper_dir, st)
         st.update(state="done", finished_at=datetime.now().isoformat(timespec="seconds"))
+    except TranslatorUnavailable as e:                  # Mac 以外。訳す仕組みが無いことを画面に出す
+        st.update(state="unsupported", error=str(e), reason="os")
     except Exception as e:  # swiftc が無い・時間切れなど
         st.update(state="error", error=str(e)[:500])
     finally:

@@ -44,6 +44,16 @@ cp config.example.json config.json
 - 必要なもの: macOS（`say` と `afconvert`）、Python 3.11 以上。OCR を使うなら Tesseract（`brew install tesseract`）。
 - データは `config.json` の `data_root`（既定 `data/`）に置く。
 
+### Windows で使うとき
+
+**Windows の実機では確かめていない。** Mac の上で OS を差し替えたテスト（`tests/test_os_paths.py`）で、道筋の選び分けと、道具が無いときの案内だけを確かめた。
+
+- 起動: `start.command` は Mac 用。`python -m venv .venv` → `.venv\Scripts\pip install -r requirements.txt` → `.venv\Scripts\python server.py --config config.json` で動かし、`http://127.0.0.1:8796/` を開く。
+- 読み上げの音声: Mac の `say` の代わりに、Windows の音声合成（PowerShell の System.Speech。Windows に元からある）で WAV を作り、**ffmpeg** で m4a にする。ffmpeg（https://ffmpeg.org/download.html）を入れて PATH に足すか、環境変数 `FFMPEG`（長さを測る `ffprobe` は `FFPROBE`）に場所を書く。声は Windows に入っている英語の声から選ぶ（Ava (Premium) は Mac の声なので、無ければ最初の英語の声）。速さ（語/分）は Windows の速さ（-10〜10）に直して渡す（175 語/分を 0 とみなす。聞き比べていない）。足りないものは「音声を作れませんでした」の横に日本語で出る。
+- 和訳: 今の和訳は Mac 内蔵の翻訳（`tools/mac_translate.swift`）だけ。Windows では「この OS では和訳が使えません」と出て、英文・読み上げ・単語帳はそのまま使える。代わりの翻訳はまだ決めていない（環境変数 `PAPER_READER_TRANSLATOR` に、同じ JSON を読み書きする実行ファイルを置けば差し替えられる）。専門用語の一覧は訳なしで作られる。
+- 音声フォルダを開くボタン: Windows ではエクスプローラーで開く（ボタンの名前は「Finder で…」のまま）。
+- OCR（文字の無いページ）: Tesseract を入れ、PyMuPDF が言語データを見つけられるよう環境変数 `TESSDATA_PREFIX` に tessdata のフォルダを書く。
+
 ## スマホ版（`pwa/`）
 
 | ファイル | 役目 |

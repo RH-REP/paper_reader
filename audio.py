@@ -9,13 +9,21 @@
   data/papers/<id>/export/00_all.m4a      本文全体を1本にしたもの
 
 作り方: say → WAV（16bit 22.05kHz mono）→ afconvert で m4a。章の1本ものは WAV を無音をはさんでつないでから変換する。
+
+Mac 以外（tts_engine()）:
+  Windows … PowerShell の System.Speech（SAPI）で同じ形の WAV を作り、ffmpeg で m4a にする。長さは ffprobe で測る。
+            **Windows の実機では未確認**（この Mac で、PowerShell を呼ぶ所を偽物に差し替えて試しただけ）。
+  そのほか … 読み上げの仕組みが無いので、音声づくりは error になり、入れるものを日本語で出す
 """
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import wave
 from concurrent.futures import ThreadPoolExecutor
@@ -39,8 +47,101 @@ NOVELTY = {"Albert", "Bad News", "Bahh", "Bells", "Boing", "Bubbles", "Cellos", 
            "Superstar", "Trinoids", "Whisper", "Wobble", "Zarvox"}   # 効果音のような声は論文向きでないので出さない
 
 
+# ---- OS ごとの読み上げの仕組み ----------------------------------------------
+# Mac は say と afconvert（従来どおり）。Windows は SAPI（PowerShell の System.Speech）と ffmpeg。
+
+def current_platform() -> str:
+    """今の OS（sys.platform）。テストではこれを差し替えて OS を変える。"""
+    return sys.platform
+
+
+def tts_engine(platform: str | None = None) -> str | None:
+    """読み上げの仕組み。Mac は "say"、Windows は "sapi"、それ以外は None（使えない）。"""
+    platform = current_platform() if platform is None else platform
+    if platform == "darwin":
+        return "say"
+    if platform == "win32":
+        return "sapi"
+    return None
+
+
+NO_TTS_HINT = "この OS では読み上げの音声を作れません（Mac の say か Windows の音声合成だけに対応しています）"
+NO_FFMPEG_HINT = ("ffmpeg が見つかりません。Windows では音声を m4a にするのに ffmpeg を使います。"
+                  "https://ffmpeg.org/download.html から入れて、ffmpeg.exe のあるフォルダを PATH に足すか、"
+                  "環境変数 FFMPEG にその場所を書いてください")
+NO_POWERSHELL_HINT = "PowerShell（powershell.exe）が見つかりません。Windows の音声合成は PowerShell から呼びます"
+
+
+def _ffmpeg(name: str = "ffmpeg") -> str | None:
+    env = os.environ.get(name.upper())
+    if env and os.path.isfile(env):
+        return env
+    return shutil.which(name)
+
+
+def _powershell() -> str | None:
+    # System.Speech は Windows PowerShell（5.1）にある。PowerShell 7（pwsh）には無いので powershell を先に探す
+    return shutil.which("powershell") or shutil.which("powershell.exe")
+
+
+def sapi_rate(wpm: int) -> int:
+    """say の速さ（語/分）を SAPI の Rate（-10〜10。0 が普通、10 で約3倍、-10 で約1/3）に直す。
+    175 語/分（say の既定）を 0 とみなす。Windows の実機では聞き比べていない。"""
+    r = round(10 * math.log(max(wpm, 1) / 175) / math.log(3))
+    return max(-10, min(10, r))
+
+
+# PowerShell に渡すスクリプトは固定の文字列。文・声・出力先は環境変数で渡す（文をコマンドに埋め込まない）
+_PS_VOICES = r"""
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+foreach ($v in $s.GetInstalledVoices()) {
+  if ($v.Enabled) { [Console]::Out.WriteLine($v.VoiceInfo.Name + "`t" + $v.VoiceInfo.Culture.Name) }
+}
+"""
+
+_PS_SAY = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+if ($env:PR_TTS_VOICE) { $s.SelectVoice($env:PR_TTS_VOICE) }
+$s.Rate = [int]$env:PR_TTS_RATE
+$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo([int]$env:PR_TTS_HZ, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+$s.SetOutputToWaveFile($env:PR_TTS_WAV, $fmt)
+$s.Speak([IO.File]::ReadAllText($env:PR_TTS_TEXT, [Text.Encoding]::UTF8))
+$s.Dispose()
+"""
+
+
+def _run_powershell(script: str, env_extra: dict | None = None) -> subprocess.CompletedProcess:
+    ps = _powershell()
+    if not ps:
+        raise RuntimeError(NO_POWERSHELL_HINT)
+    env = {**os.environ, **(env_extra or {})}
+    # -EncodedCommand（UTF-16LE の base64）で渡す。-Command だと引数の引用符の扱いでスクリプトが崩れることがある
+    import base64
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return subprocess.run([ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, check=True)
+
+
 def voices() -> list[dict]:
-    """say で使える英語の声。"""
+    """say で使える英語の声（Windows は SAPI の英語の声。Mac・Windows 以外は空）。"""
+    engine = tts_engine()
+    if engine == "sapi":
+        try:
+            out = _run_powershell(_PS_VOICES).stdout
+        except (RuntimeError, OSError, subprocess.CalledProcessError):
+            return []
+        vs = []
+        for line in out.splitlines():
+            name, _, culture = line.strip().partition("\t")
+            if name and culture.startswith("en-"):
+                vs.append({"name": name, "lang": culture.replace("-", "_")})
+        return vs
+    if engine != "say":
+        return []
     out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True).stdout
     vs = []
     for line in out.splitlines():
@@ -97,16 +198,41 @@ def _cache_key(voice: str | None, rate: int, text: str) -> str:
 
 
 def _say(text: str, wav: Path, voice: str | None, rate: int):
+    engine = tts_engine()
+    if engine == "sapi":
+        return _say_sapi(text, wav, voice, rate)
+    if engine != "say":
+        raise RuntimeError(NO_TTS_HINT)
     cmd = ["say", "-r", str(rate), "-o", str(wav), f"--data-format={DATA_FORMAT}"]
     if voice:
         cmd[1:1] = ["-v", voice]
     subprocess.run(cmd + ["--", text], check=True, capture_output=True)
 
 
+def _say_sapi(text: str, wav: Path, voice: str | None, rate: int):
+    """Windows の SAPI で、say と同じ形の WAV（16bit・RATE_HZ・モノラル）を作る。Windows の実機では未確認。"""
+    txt = wav.with_name(wav.name + ".txt")
+    txt.write_text(text, encoding="utf-8")
+    try:
+        _run_powershell(_PS_SAY, {"PR_TTS_TEXT": str(txt), "PR_TTS_WAV": str(wav), "PR_TTS_VOICE": voice or "",
+                                  "PR_TTS_RATE": str(sapi_rate(rate)), "PR_TTS_HZ": str(RATE_HZ)})
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"Windows の音声合成に失敗しました: {(e.stderr or '').strip()[:300]}") from e
+    finally:
+        txt.unlink(missing_ok=True)
+
+
 def _to_m4a(wav: Path, m4a: Path):
     tmp = m4a.with_suffix(".tmp.m4a")
-    subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", "-b", str(BITRATE), str(wav), str(tmp)],
-                   check=True, capture_output=True)
+    if tts_engine() == "say":
+        subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", "-b", str(BITRATE), str(wav), str(tmp)],
+                       check=True, capture_output=True)
+    else:
+        ff = _ffmpeg()
+        if not ff:
+            raise RuntimeError(NO_FFMPEG_HINT)
+        subprocess.run([ff, "-nostdin", "-loglevel", "error", "-y", "-i", str(wav), "-c:a", "aac",
+                        "-b:a", str(BITRATE), "-f", "mp4", str(tmp)], check=True, capture_output=True)
     tmp.replace(m4a)
 
 
@@ -128,6 +254,16 @@ def _wav_seconds(p: Path) -> float:
 
 
 def _m4a_seconds(p: Path) -> float:
+    if tts_engine() != "say":
+        probe = _ffmpeg("ffprobe")
+        if not probe:
+            return 0.0
+        out = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
+                             capture_output=True, text=True).stdout.strip()
+        try:
+            return round(float(out), 3)
+        except ValueError:
+            return 0.0
     out = subprocess.run(["afinfo", str(p)], capture_output=True, text=True).stdout
     m = re.search(r"estimated duration:\s*([\d.]+)", out)
     return round(float(m.group(1)), 3) if m else 0.0

@@ -75,6 +75,21 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+
+
+def reveal_folder(path: Path):
+    """フォルダをファイルの窓で開く。Mac は従来どおり open。Windows はエクスプローラー（実機では未確認）。"""
+    if sys.platform == "darwin":
+        subprocess.run(["open", str(path)], check=False)
+    elif sys.platform == "win32":
+        import os
+        os.startfile(str(path))  # type: ignore[attr-defined]  # Windows にだけある
+    else:
+        import shutil
+        if shutil.which("xdg-open"):
+            subprocess.run(["xdg-open", str(path)], check=False)
+
+
 import aifix  # noqa: E402
 import feedback  # noqa: E402
 from applog import AppLog, scrub  # noqa: E402
@@ -720,7 +735,7 @@ class Handler(SimpleHTTPRequestHandler):
                 started = app.start_audio(pid, force=True)
                 return self._json({"started": started, **audio.status(d)})
             (d / "export").mkdir(exist_ok=True)
-            subprocess.run(["open", str(d / "export")], check=False)
+            reveal_folder(d / "export")
             return self._json({"opened": str(d / "export")})
         m = re.fullmatch(r"/api/papers/([0-9a-f]{8})/sections", path)
         if m:
