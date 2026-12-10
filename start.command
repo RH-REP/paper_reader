@@ -1,4 +1,6 @@
 #!/bin/zsh
+# launcher: no-terminal
+# ↑ ランチャーの .app はこの印を見て、ターミナルを出さずに裏でこの起動口を走らせる（出力は log/launch.log）。
 # paper_reader の起動口。コードはこのフォルダ（開発側 repo の clone。update.command で pull して
 # 取り込む。直すのは開発側）。設定（config.json）・取り込んだ論文（data/）もこのフォルダ。
 # 初回は .venv を作って pymupdf / pysbd を入れる（ネットが要る）。

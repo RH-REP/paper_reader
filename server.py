@@ -98,6 +98,7 @@ import bundle  # noqa: E402
 import figures  # noqa: E402
 import folders  # noqa: E402
 import glossary  # noqa: E402
+import idle_stop  # noqa: E402
 import pronounce  # noqa: E402
 import quality  # noqa: E402
 import translate  # noqa: E402
@@ -927,6 +928,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8796)
     ap.add_argument("--config", type=Path, default=None)
+    idle_stop.add_argument(ap)        # --idle-minutes（既定 10。0 で止めない）
     a = ap.parse_args()
     app = App(a.config)
     app.log.start_info(sys.argv, {"port": a.port, "data_root": "<data>", "voice": app.cfg["voice"], "rate": app.cfg["rate"],
@@ -939,8 +941,9 @@ def main():
         def handle_error(self, request, client_address):     # API の処理の例外もクラッシュのレポートにする
             app.log.crash("request", traceback.format_exc())
 
-    srv = Server(("127.0.0.1", a.port), Handler)
+    srv = Server(("127.0.0.1", a.port), idle_stop.wrap(Handler))
     print(f"paper_reader: http://127.0.0.1:{a.port}/  data_root={app.cfg['data_root']}", flush=True)
+    idle_stop.start(srv, a.idle_minutes)      # 画面（assets/alive.js）の合図が途絶えて決めた時間たつと、serve_forever() が戻る
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
