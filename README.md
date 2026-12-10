@@ -47,6 +47,8 @@ cp config.example.json config.json
 
 ### Windows で使うとき
 
+`start.bat` をダブルクリックで開く（Python 3.10 以上が要る。先に `update.bat --auto` で最新を取り込み、`start_win.py` が初回だけ `.venv` を作って部品を入れ、サーバーを立ててブラウザで開く。止めるときはそのウインドウを閉じる。もう動いているときは立て直さずに、その画面を開く）。
+
 **Windows の実機では確かめていない。** Mac の上で OS を差し替えたテスト（`tests/test_os_paths.py`）で、道筋の選び分けと、道具が無いときの案内だけを確かめた。
 
 - 起動: `start.command` は Mac 用。`python -m venv .venv` → `.venv\Scripts\pip install -r requirements.txt` → `.venv\Scripts\python server.py --config config.json` で動かし、`http://127.0.0.1:8796/` を開く。
