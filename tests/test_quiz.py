@@ -11,7 +11,6 @@ import threading
 import unittest
 import urllib.request
 import zipfile
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -81,8 +80,7 @@ class QuizCheckTest(unittest.TestCase):
         self.assertIn("check_paper.py", prompt)
         self.assertNotIn("## 図・表・数式", prompt)
         (self.d / "quiz.json").write_text(json.dumps(good_quiz()))
-        server.Handler.app = self.app
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        srv = server.SITE.server(0, self.app)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             base = f"http://127.0.0.1:{srv.server_address[1]}/api/papers/{self.pid}"

@@ -11,7 +11,6 @@ import threading
 import unittest
 import urllib.request
 import zipfile
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pymupdf
@@ -89,8 +88,8 @@ class FiguresTest(unittest.TestCase):
             self.assertIn(f"papers/{m['id']}/figures/{it['file']}", names)
         cfg = self.tmp / "config.json"
         cfg.write_text(json.dumps({"data_root": "data", "online_dict": False}))
-        server.Handler.app = server.App(cfg)
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        app = server.App(cfg)
+        srv = server.SITE.server(0, app)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             base = f"http://127.0.0.1:{srv.server_address[1]}/api/papers/{m['id']}/figures"

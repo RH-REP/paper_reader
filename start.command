@@ -83,7 +83,7 @@ select_port
 if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then stop_existing_server; fi
 
 cd "$USE_DIR"
-nohup "$PYTHON_BIN" "$USE_DIR/server.py" --port "$PORT" --config "$CONFIG_FILE" >>"$LOG_FILE" 2>&1 &
+nohup "$PYTHON_BIN" "$USE_DIR/server.py" --no-open --port "$PORT" --config "$CONFIG_FILE" >>"$LOG_FILE" 2>&1 &
 
 for _ in {1..40}; do
   if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then

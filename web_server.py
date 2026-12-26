@@ -1,0 +1,822 @@
+# web_server.py - 手元だけで使う app のサーバーの土台（private 用。ログインのある app・公開する app には使わない）
+# 正本は app_dev/dev_tools/shared_modules/modules/web_server/web_server.py。各 app はそのまま写して使う（直すときは正本を直して写し直す）。
+# 標準ライブラリだけ。Python 3.9 以上。Mac と Windows の両方。元は word_book・paper_coach・folder_notes・pdf_editor の server.py（2026-12-26）。
+#
+# 使い方:
+#   import web_server as web
+#
+#   def today(req):                       # 受け口の関数は、頼みを受けて返事を返すだけ
+#       return req.app.today(req.one("new"))                     # dict・list は JSON で返る
+#   def word_ja(req):
+#       return req.app.word_ja(req.json.get("k"), req.json.get("ja"))
+#
+#   SITE = web.Site("word_book", APP_VERSION, HERE / "static",
+#                   [web.get("/api/today", today), web.post("/api/word/ja", word_ja)],
+#                   csp=web.CSP_BANG,     # 必ず書く。書かなければ起動で止まる（下の「CSP」）
+#                   port=8816, errors=(core.StoreError,))
+#   SITE.add_arguments(parser)            # --port・--no-open（idle_stop.py が隣にあれば --idle-minutes も）
+#   sys.exit(SITE.run(args, build))       # build() は app の中身を作って返す。もう動いているときは呼ばない
+#
+# 部品が受け持つ物:
+#   待ち受けは 127.0.0.1 だけ（変える口は無い）／Host の確認（全部の頼み）／Origin の確認（書き換える頼みと、受け口を読む頼み）／
+#   本文の大きさ・種類・JSON／守りの頭の行（nosniff・CSP・no-store ほか）／画面のファイル（フォルダの外・. で始まる物・決めた種類でない物は 404。
+#   途中からの読み出し Range）／誤りの返事 {"error": "文"}／GET /api/meta（名前・版・pid）／POST …/api/alive（idle_stop。これも Host と Origin を先に確かめる）／
+#   口探し・同じ版がもう動いていれば開くだけ・違う版なら入れ替え・置き場の違う同じ名前の app には触れない／合図（SIGTERM・Ctrl+C など）での終了。
+#   記録には、受け口の名前と誤りの種類だけを書く。頼みの中身・道筋・ファイルの場所は書かない。
+#   断る順は、403（Host・Origin）→ 404（道筋）→ 411（長さ）→ 413（大きさ）→ 415（種類）→ 400（中身）。無い方法は、標準の部品の 501 のまま。
+#   鍵は持たない。頼みは同時に来る。読む受け口（GET・HEAD）でも中で保存するなら、app が鍵をかける。
+#
+# CSP（画面が読み込める物・送れる先の決まり）は、app が必ずどれかを書く:
+#   csp=web.CSP_BANG                       同じ場所だけ＋data: の画像＋その場の <style>＋「!」の対話の送り先（127.0.0.1:8934）
+#   csp={}                                 「!」の送り先も無い、いちばん固い形
+#   csp={"connect-src": [web.ISSUE_HUB, "http://…"]}   いちばん固い形に足す
+#   csp=None                               送らない（今まで送っていない app を、動きを変えずに組み替えるとき）
+#
+# 受け口（道筋は字のまま比べる。最後を /* にすると、その下を全部受けて、残りが req.rest に入る）:
+#   get(道筋, 関数)                                   読むだけ
+#   post(道筋, 関数, body="json", limit=None)         書き換える。body に "application/pdf" などを書くと、本文は req.read() で受ける
+#                                                     empty=False 空の本文も、種類と中身を見て断る（既定は {} と読む）
+#                                                     check_type=False Content-Type を見ない（Origin の確認だけが頼りになる）
+#   route("PUT", 道筋, 関数, …)                       ほかの方法（書き換える頼みとして扱う）
+#   meta(more=None, local_apps=False)                 /api/meta に欄を足す・ほかの app の画面にも読ませるときだけ書く。more は (req) → dict
+#   raw(道筋, 関数)                                   守りを通したあと、req.handler（BaseHTTPRequestHandler）で app が自分で返す。
+#                                                     例: web.raw("/api/ai/*", lambda req: req.app.ai.handle(req.handler))
+#   関数の返す物: dict・list・None（{} になる）か Reply(中身, 状態, type=, headers=, download=) か File(場所)
+#   断るとき: raise Fail("文", 状態, ほかの欄=値)。app の例外は errors に渡す（(型, …) なら字は str(e)・番号は e.status（無ければ 400）。
+#   {型: 例外 → Fail の関数} なら、番号と字を app が決める。OSError なども替えられる）
+#   思わぬ例外: 500 と決まった字を返し、applog.write_crash に、中身を除いて渡す。渡し方を替えるなら on_crash=関数 (例外, 受け口の名前)
+#
+# もう動いている自分の見分け方は、/api/meta の返事（既定。置き場の違う同じ名前の app は、別の物と見る）。
+#   who=関数 (site, 口) → {"version": …, "pid": …} か None   app が自分で見分ける
+#   who=None                               二重起動を見ない（ふさがっていたら次の口で開く）
+#
+# 前の試験が make_server(0, app) などを使うときは、app に薄い入り口を残せる:
+#   def make_server(port, app, search=True): return SITE.server(port, app, search)      # httpd.server_address・httpd.app が使える
+#
+# ゆるめるとき（既定がいちばん固い。app の側に、わけと一緒に書く）:
+#   types={".zip": "application/zip"}      画面のファイルとして出してよい種類を足す
+#   allow_no_origin=True                   Origin の無い書き込み（ほかのプログラムや curl から）を受ける。ブラウザはいつも付けるので、ふつうは要らない
+#   get(道筋, 関数, local_apps=True)       その受け口だけ、この機械のほかの app の画面（127.0.0.1・localhost のほかの口）からも読ませる
+#   max_body=…・limit=…                    本文の上限（既定 1 MB）
+from __future__ import annotations
+
+import errno
+import hashlib
+import http.client
+import json
+import logging
+import os
+import signal
+import socket
+import socketserver
+import sys
+import threading
+import time
+import traceback
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+try:
+    import applog
+except ImportError:
+    applog = None
+try:
+    import idle_stop
+except ImportError:
+    idle_stop = None
+
+logger = applog.logger if applog else logging.getLogger("web_server")
+
+HOST = "127.0.0.1"
+ISSUE_HUB = "http://127.0.0.1:8934"        # 「!」の対話の送り先（feedback.js の既定）
+PORT_TRIES = 50
+MAX_BODY = 1024 * 1024
+BODY_WAIT = 30.0                           # 本文の次の字を待つ秒
+CLOSE_WAIT = 3.0                           # 終わるとき、途中の頼みを待つ秒
+CHUNK = 256 * 1024
+JSON_TYPE = "application/json; charset=utf-8"
+
+TYPES = {
+    ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8", ".json": JSON_TYPE, ".txt": "text/plain; charset=utf-8", ".svg": "image/svg+xml",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".ico": "image/x-icon",
+    ".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf", ".otf": "font/otf", ".wasm": "application/wasm",
+    ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".mp4": "video/mp4", ".webm": "video/webm",
+}
+# style の 'unsafe-inline' は、共通の部品（dialog.js・feedback.js など）が <style> を足すために要る。script は自分のファイルだけ
+CSP = {"default-src": ["'self'"], "script-src": ["'self'"], "style-src": ["'self'", "'unsafe-inline'"], "img-src": ["'self'", "data:", "blob:"],
+       "connect-src": ["'self'"], "object-src": ["'none'"], "base-uri": ["'none'"], "form-action": ["'self'"], "frame-ancestors": ["'none'"]}
+CSP_BANG = {"connect-src": [ISSUE_HUB]}
+CSP_MORE = ("font-src", "media-src", "worker-src", "frame-src", "child-src", "manifest-src")
+MESSAGES = {
+    "host": "この画面は、この機械のブラウザからだけ開けます。",
+    "read": "ほかのページからは読めません。",
+    "write": "ほかのページからの書き込みは受け付けません。",
+    "none": "そのページはありません。",
+    "length": "書き込みの長さが分かりません。",
+    "large": "一度に送る量が多すぎます。",
+    "type": "書き込みの形式が違います。画面を再読み込みしてください。",
+    "json": "送られた中身を読めませんでした。画面を再読み込みしてください。",
+    "slow": "送られた中身が途中で止まりました。もう一度試してください。",
+    "disk": "保存できませんでした。ディスクの空きを確かめてから、もう一度試してください。",
+    "broken": "うまく処理できませんでした。画面を再読み込みして、もう一度試してください。",
+}
+
+
+class Fail(Exception):
+    """画面に出す文を持つ断り。raise Fail("文", 404, code="x")"""
+
+    def __init__(self, message, status=400, **extra):
+        super().__init__(message)
+        self.message, self.status, self.extra = str(message), int(status), extra
+
+
+class _Gone(Exception):
+    """相手がつながりを切った"""
+
+
+class Reply:
+    def __init__(self, body=None, status=200, type=None, headers=None, download=None):
+        if isinstance(body, (bytes, bytearray)):
+            self.body, self.type = bytes(body), type or "application/octet-stream"
+        elif isinstance(body, str):
+            self.body, self.type = body.encode("utf-8"), type or TYPES[".txt"]
+        elif body is None or isinstance(body, (dict, list)):
+            self.body, self.type = json.dumps({} if body is None else body, ensure_ascii=False).encode("utf-8"), type or JSON_TYPE
+        else:
+            raise TypeError("返事にできない型")
+        self.status, self.headers = status, dict(headers or {})
+        _name_download(self.headers, download)
+
+
+class File:
+    """1 つのファイルを返す（途中からの読み出しも受ける）。道筋の確かめは、呼ぶ前に inside() でする"""
+
+    def __init__(self, path, type=None, headers=None, download=None):
+        self.path, self.headers = Path(path), dict(headers or {})
+        self.type = type or TYPES.get(self.path.suffix.lower(), "application/octet-stream")
+        _name_download(self.headers, download)
+
+
+def _name_download(headers, name):
+    if name:
+        plain = name.isascii() and name.isprintable() and not set(name) & set('"\\')
+        headers["Content-Disposition"] = 'attachment; filename="%s"' % name if plain else "attachment; filename*=UTF-8''" + quote(name, safe="")
+
+
+def inside(root, rel):
+    """root の中の、rel（URL の道筋の残り。%xx は戻してから渡す）のファイル。外に出る道・. で始まる物・無い物は None"""
+    if "\\" in rel or "\x00" in rel or ":" in rel:       # : は Windows の別のドライブと、ファイルの裏の流れ
+        return None
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if not parts or any(p.startswith(".") for p in parts):
+        return None
+    try:
+        base = Path(root).resolve()
+        target = base.joinpath(*parts).resolve()         # 外を指すリンクも、ここで外と分かる
+        return target if base in target.parents and target.is_file() else None
+    except (OSError, ValueError):                        # 長すぎる名前など
+        return None
+
+
+class _Route:
+    def __init__(self, method, path, fn, body="json", limit=None, raw=False, empty=True, check_type=True, local_apps=False):
+        self.method, self.path, self.fn, self.body, self.limit, self.raw = method.upper(), path, fn, body, limit, raw
+        self.empty, self.check_type, self.local_apps = empty, check_type, local_apps
+        if not path.startswith("/") or "?" in path or "*" in path.removesuffix("/*"):
+            raise ValueError("道筋の書き方が違う：%s" % path)
+        if path == "/api/alive":
+            raise ValueError("%s は部品が受け持つ" % path)
+
+
+def get(path, fn, local_apps=False):
+    return _Route("GET", path, fn, local_apps=local_apps)
+
+
+def post(path, fn, body="json", limit=None, empty=True, check_type=True):
+    return _Route("POST", path, fn, body, limit, empty=empty, check_type=check_type)
+
+
+def route(method, path, fn, body="json", limit=None, empty=True, check_type=True):
+    if method.upper() in ("GET", "HEAD"):
+        raise ValueError("読む受け口は get で書く")
+    return _Route(method, path, fn, body, limit, empty=empty, check_type=check_type)
+
+
+def raw(path, fn, limit=None):
+    return _Route("*", path, fn, None, limit, raw=True)
+
+
+def meta(more=None, local_apps=False, path="/api/meta"):
+    """名前・版・pid を返す受け口。more の欄と置き場の印は、ほかの app の画面には渡さない"""
+    def answer(req):
+        site = req.handler.site
+        own = {"app": site.name, "pid": os.getpid(), "version": site.version}
+        if req.other:
+            return own
+        return Reply(dict(more(req) if more else {}, **own), headers={"X-App-Root": site.root_id})
+    return get(path, answer, local_apps)
+
+
+class _Body:
+    """本文。決めた長さより先（次の頼み）は読ませない"""
+
+    def __init__(self, handler, length):
+        self.handler, self.file, self.left = handler, handler.rfile, length
+
+    def read(self, n=-1):
+        out = b""
+        want = self.left if n is None or n < 0 else min(n, self.left)
+        while len(out) < want:
+            part = self._some(self.file.read1, min(CHUNK, want - len(out)))
+            out += part
+        return out
+
+    def readline(self, n=-1):
+        return self._some(self.file.readline, self.left if n is None or n < 0 else min(n, self.left)) if self.left else b""
+
+    def _some(self, fn, n):
+        sock = self.handler.connection
+        sock.settimeout(BODY_WAIT)
+        try:
+            part = fn(n)
+        except socket.timeout:
+            raise Fail(self.handler.site.messages["slow"], 408) from None
+        except OSError:
+            raise _Gone() from None
+        finally:
+            try:
+                sock.settimeout(None)
+            except OSError:
+                pass
+        if not part:
+            raise _Gone()
+        self.left -= len(part)
+        return part
+
+
+class Request:
+    """受け口の関数が受ける物"""
+
+    def __init__(self, handler, path, rest, body, other=None):
+        self.handler, self.path, self.rest, self._body = handler, path, rest, body
+        self.app, self.method, self.headers = handler.server.app, handler.command, handler.headers
+        self.query = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
+        self.json = {}
+        self.other = other                               # local_apps の受け口を読んでいる、ほかの app の画面の Origin（自分の画面なら None）
+
+    def one(self, name, default=None):
+        """?name=… の 1 つ目。無いか空なら default"""
+        return next((v for v in self.query.get(name, []) if v), default)
+
+    def all(self, name):
+        return list(self.query.get(name, []))
+
+    @property
+    def length(self):
+        return self._body.left
+
+    def read(self, n=-1):
+        """JSON でない本文。大きい物は read(n) を、空が返るまでくり返す"""
+        return self._body.read(n)
+
+
+def _places(exc):
+    """誤りの種類と、起きた所（ファイルの名前と行だけ）。文・値・場所は、中身が入りうるので書かない"""
+    out = []
+    while exc is not None and len(out) < 5:
+        at = " < ".join("%s:%d %s" % (Path(f.filename).name, f.lineno, f.name) for f in reversed(traceback.extract_tb(exc.__traceback__)[-12:]))
+        no = getattr(exc, "errno", None)
+        out.append("%s%s %s" % (type(exc).__name__, "（%s）" % errno.errorcode.get(no, no) if isinstance(no, int) else "", at))
+        exc = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
+    return "\n  もと: ".join(out)
+
+
+class Crash(Exception):
+    """記録に残す、中身を除いた誤り"""
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    site = None                                          # Site が子クラスを作って入れる
+
+    def version_string(self):
+        return self.site.name
+
+    def log_message(self, fmt, *args):                   # 1 件ごとの通信は記録しない（道筋に中身が入りうる）
+        pass
+
+    # ---- 返す ----
+    def send_response_only(self, code, message=None):
+        self._named, self._started = set(), True
+        super().send_response_only(code, message)
+
+    def send_header(self, keyword, value):
+        if "\r" in str(value) or "\n" in str(value) or "\r" in keyword or "\n" in keyword:
+            raise ValueError("頭の行に改行がある")
+        self._named.add(keyword.lower())
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        """守りの頭の行。app や、ほかの部品（idle_stop・ai_chat_backend）が自分で書いた物があれば、それを使う"""
+        for k, v in self.site.headers.items():
+            if k.lower() not in self._named:
+                self.send_header(k, v)
+        super().end_headers()
+
+    def handle_expect_100(self):
+        self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        return True
+
+    def _write(self, reply, close=False):
+        fh = None
+        try:
+            status, headers = reply.status if isinstance(reply, Reply) else 200, dict(reply.headers)
+            if isinstance(reply, File):
+                fh = open(reply.path, "rb")
+                size = os.fstat(fh.fileno()).st_size
+                start, count, status = self._range(size)
+                headers["Accept-Ranges"] = "bytes"
+                if status == 206:
+                    headers["Content-Range"] = "bytes %d-%d/%d" % (start, start + count - 1, size)
+                elif status == 416:
+                    headers["Content-Range"] = "bytes */%d" % size
+            else:
+                count = len(reply.body)
+            for k, v in headers.items():                 # 書き始めてから誤りにならないように、先に確かめる
+                if any(c in "%s%s" % (k, v) for c in "\r\n"):
+                    raise ValueError("頭の行に改行がある")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", reply.type)
+                self.send_header("Content-Length", str(count))
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                if close:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                if self.command == "HEAD":
+                    return
+                if fh is None:
+                    self.wfile.write(reply.body)
+                    return
+                fh.seek(start)
+                while count:
+                    part = fh.read(min(CHUNK, count))
+                    if not part:                         # 送る間に短くなった
+                        self.close_connection = True
+                        return
+                    self.wfile.write(part)
+                    count -= len(part)
+            except OSError:
+                raise _Gone() from None
+        finally:
+            if fh:
+                fh.close()
+
+    def _range(self, size):
+        """（始まり, 長さ, 状態）。分からない書き方・いくつも並べた物は、全部を返す"""
+        kind, _, text = (self.headers.get("Range") or "").strip().partition("=")
+        a, dash, b = text.strip().partition("-")
+        if kind.lower() != "bytes" or not dash or self.headers.get("If-Range") or not all(x == "" or (x.isascii() and x.isdigit()) for x in (a, b)) or not (a or b):
+            return 0, size, 200
+        if a and b and int(b) < int(a):
+            return 0, size, 200
+        start = int(a) if a else max(0, size - int(b))
+        end = min(size - 1, int(b)) if a and b else size - 1
+        if start > end:
+            return 0, 0, 416
+        return start, end - start + 1, 206
+
+    # ---- 守り ----
+    def _own(self):
+        port = self.server.server_address[1]
+        return ("127.0.0.1:%d" % port, "localhost:%d" % port)
+
+    def _check_host(self):
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or hosts[0].strip().lower() not in self._own():
+            logger.warning("Host が手元のものでない頼みを断った")
+            raise Fail(self.site.messages["host"], 403)
+
+    def _check_origin(self, write, local_apps):
+        """自分の画面からの頼みか。戻り値：local_apps の受け口を読ませる、ほかの手元の app の Origin"""
+        origins = self.headers.get_all("Origin") or []
+        if not origins:
+            if write and not self.site.allow_no_origin:
+                ok = False
+            else:
+                ok = (self.headers.get("Sec-Fetch-Site") or "same-origin").lower() in ("same-origin", "none")
+        else:
+            origin = origins[0].strip().lower()
+            ok = len(origins) == 1 and origin in ["http://" + n for n in self._own()]
+            if not ok and local_apps and not write and len(origins) == 1 and _local_origin(origin):
+                return origins[0].strip()
+        if not ok:
+            logger.warning("ほかのページからの頼みを断った（%s）", "書き込み" if write else "読み取り")
+            raise Fail(self.site.messages["write" if write else "read"], 403)
+        return None
+
+    def _length(self, write):
+        sizes = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") is not None or len(sizes) > 1 or (sizes and not (sizes[0].strip().isascii() and sizes[0].strip().isdigit())) or (write and not sizes):
+            raise Fail(self.site.messages["length"], 411)
+        return int(sizes[0]) if sizes else 0
+
+    def _unread(self):
+        """まだ読んでいない本文の長さの見込み（切る前に読み捨てる分）"""
+        size = (self.headers.get("Content-Length") or "0").strip()
+        return int(size) if size.isascii() and size.isdigit() and self.headers.get("Transfer-Encoding") is None else CHUNK
+
+    # ---- 受ける ----
+    def _handle(self):
+        self._started, self._drain_left = False, 0
+        self.server.enter()
+        try:
+            try:
+                reply, close = self._answer()
+            except _Gone:
+                raise
+            except Exception as e:                       # Fail も、app の例外も、思わぬ誤りも
+                reply, close = self.site.refuse(e, self._label), True
+            if reply is not None and not self._started:
+                try:
+                    self._write(reply, close)
+                except _Gone:
+                    raise
+                except Exception as e:                   # ファイルが無くなった・頭の行がおかしい
+                    if self._started:
+                        raise _Gone() from None
+                    close = True
+                    self._write(self.site.refuse(e, self._label), close)
+            if close:
+                self.close_connection = True
+                self._drain()
+        except (_Gone, OSError):
+            self.close_connection = True
+        finally:
+            self.server.leave()
+
+    do_GET = do_HEAD = do_POST = _handle               # ほかの方法は、受け口があるときだけ Site が足す
+
+    def _drain(self):
+        """読まなかった本文を少しだけ読み捨てる。残したまま切ると、断りの文が画面に届かないことがある"""
+        left = min(self._drain_left, 8 * MAX_BODY)
+        if left <= 0:
+            return
+        self.connection.shutdown(socket.SHUT_WR)
+        self.connection.settimeout(0.5)
+        end = time.monotonic() + 2
+        while left > 0 and time.monotonic() < end:
+            part = self.rfile.read1(min(CHUNK, left))
+            if not part:
+                return
+            left -= len(part)
+
+    def _answer(self):
+        """（返事, つながりを切るか）。守りの順：Host・Origin 403 → 道筋 404 → 長さ 411 → 大きさ 413 → 種類 415 → 中身 400"""
+        site, write, path = self.site, self.command not in ("GET", "HEAD"), self.path.split("?", 1)[0].split("#", 1)[0]
+        self._label, self._drain_left = "断り", self._unread()
+        self._check_host()
+        if not path.startswith("/"):
+            raise Fail(site.messages["none"], 400)
+        found, rest = site.find("GET" if self.command == "HEAD" else self.command, path)
+        alive = idle_stop is not None and self.command == "POST" and idle_stop.is_alive_path(path)
+        other = self._check_origin(write, bool(found and found.local_apps)) if write or found or path.startswith("/api/") else None
+        if idle_stop:
+            idle_stop.mark_seen()
+        if not found and not alive:
+            self._label = "画面のファイル"
+            f = None if write else site.page(path)
+            if f is None:
+                raise Fail(site.messages["none"], 404)
+            return File(f, site.types[f.suffix.lower()]), self._drain_left > 0
+        self._label = found.path if found else "/api/alive"
+        length = self._length(write)
+        if length > ((found.limit if found else None) or site.max_body):
+            raise Fail(site.messages["large"], 413)
+        body = _Body(self, length)
+        if alive or found.raw:
+            keep, self.rfile = self.rfile, body          # app が自分で読む分も、決めた長さまで
+            try:
+                if alive:
+                    idle_stop.handle_alive(self)
+                else:
+                    found.fn(Request(self, path, rest, body, other))
+            finally:
+                self.rfile, self._drain_left = keep, body.left
+            return None, body.left > 0 or not self._started
+        req = Request(self, path, rest, body, other)
+        if write and (length or not found.empty):
+            want = "application/json" if found.body == "json" else found.body
+            if found.check_type and (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != want:
+                raise Fail(site.messages["type"], 415)
+            if found.body == "json":
+                req.json = self._json(body)
+                self._drain_left = 0
+        out = found.fn(req)
+        self._drain_left = body.left
+        out = out if isinstance(out, (Reply, File)) else Reply(out)
+        if other is not None:
+            out.headers.update({"Access-Control-Allow-Origin": other, "Vary": "Origin"})
+        return out, body.left > 0
+
+    def _json(self, body):
+        def no(_):
+            raise ValueError
+        try:
+            obj = json.loads(body.read().decode("utf-8"), parse_constant=no)       # NaN などは JSON に無い
+        except (ValueError, RecursionError):
+            obj = None
+        if not isinstance(obj, dict):
+            raise Fail(self.site.messages["json"], 400)
+        return obj
+
+
+def _local_origin(origin):
+    """http://127.0.0.1:<口> か http://localhost:<口>（この機械のほかの app の画面）"""
+    name, _, port = origin.removeprefix("http://").partition(":") if origin.startswith("http://") else ("", "", "")
+    return name in ("127.0.0.1", "localhost") and port.isascii() and port.isdigit()
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def __init__(self, addr, handler, app, reuse=False):
+        self.app, self._busy, self._lock = app, 0, threading.Lock()
+        self.allow_reuse_address = reuse
+        super().__init__(addr, handler)
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        socketserver.TCPServer.server_bind(self)         # 標準の server_bind は、機械の名前を引いて待たされることがある
+        self.server_name, self.server_port = HOST, self.server_address[1]
+
+    def enter(self):
+        with self._lock:
+            self._busy += 1
+
+    def leave(self):
+        with self._lock:
+            self._busy -= 1
+
+    def wait_quiet(self, seconds):
+        end = time.monotonic() + seconds
+        while self._busy > 0 and time.monotonic() < end:
+            time.sleep(0.02)
+
+    def handle_error(self, request, client_address):
+        e = sys.exc_info()[1]
+        if not isinstance(e, (ConnectionError, socket.timeout)):
+            logger.error("つながりの処理で誤り: %s", _places(e))
+
+
+class Site:
+    def __init__(self, name, version, static, routes, csp=..., port=8000, static_at="/static/", index="index.html", errors=(), max_body=MAX_BODY, types=None,
+                 allow_no_origin=False, who=..., on_crash=None, error_body=None, messages=None, home=None, opening="%(app)s を開いています: %(url)s"):
+        """static      画面のフォルダ。/ は index、static_at の下がフォルダの中（static_at="/" なら、フォルダがそのまま見える）
+        error_body  誤りの返事の形を変える (文, 状態, ほかの欄) → dict。既定 {"error": 文, …}
+        messages    断りの文を変える（MESSAGES の鍵）
+        home        app の置き場（既定は static の 1 つ上）。置き場の違う同じ名前の app を見分ける
+        opening     起動したときに出す 1 行（%(app)s・%(url)s）"""
+        self.name, self.version, self.static, self.port, self.index = name, str(version), Path(static), port, index
+        if csp is ...:
+            raise ValueError("csp を書く：web.CSP_BANG（「!」が動く形）か、None（送らない）か、足し分")
+        if not self.static.is_dir():
+            raise ValueError("画面のフォルダが無い")
+        self.static_at, self.max_body = "/" + static_at.strip("/") + "/" if static_at.strip("/") else "/", max_body
+        self.allow_no_origin, self.who, self.on_crash, self.opening = allow_no_origin, by_meta if who is ... else who, on_crash, opening
+        self.error_body = error_body or (lambda message, status, extra: dict({"error": message}, **extra))
+        self.errors = errors if isinstance(errors, dict) else {t: None for t in errors}
+        self.types = dict(TYPES, **{k.lower(): v for k, v in (types or {}).items()})
+        self.messages = dict(MESSAGES, **(messages or {}))
+        self.root_id = hashlib.sha256(str(Path(home or self.static.parent).resolve()).encode("utf-8")).hexdigest()[:12]
+        self.exact, self.under = {}, []
+        routes = list(routes)
+        if not any(r.method == "GET" and r.path == "/api/meta" for r in routes):
+            routes.append(meta())
+        for r in routes:
+            key = (r.method, r.path)
+            if key in self.exact or any(key == (x.method, x.path) for x in self.under):
+                raise ValueError("同じ受け口が 2 つある：%s %s" % key)
+            if r.path.endswith("/*"):
+                self.under.append(r)
+            else:
+                self.exact[key] = r
+        self.under.sort(key=lambda r: -len(r.path))
+        self.headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                        "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": "same-origin"}
+        if csp is not None:
+            self.headers["Content-Security-Policy"] = self._csp(csp)
+        methods = {r.method for r in routes} - {"*"}
+        self.handler = type("Handler", (_Handler,), dict({"do_" + m: _Handler._handle for m in methods}, site=self))
+
+    @staticmethod
+    def _csp(more):
+        out = {k: list(v) for k, v in CSP.items()}
+        for k, values in more.items():
+            if k not in CSP and k not in CSP_MORE:
+                raise ValueError("CSP に無い決まり：%s" % k)
+            if isinstance(values, str) or any(set(v) & set(" ;,\r\n") for v in values):
+                raise ValueError("CSP の足し分は、1 つずつの並びで書く：%s" % k)
+            out[k] = [v for v in out.get(k, out["default-src"]) if v != "'none'"] + list(values)
+        return "; ".join("%s %s" % (k, " ".join(dict.fromkeys(v))) for k, v in out.items())
+
+    def find(self, method, path):
+        r = self.exact.get((method, path)) or self.exact.get(("*", path))
+        if r:
+            return r, ""
+        for r in self.under:
+            if r.method in (method, "*") and path.startswith(r.path[:-1]):
+                return r, unquote(path[len(r.path) - 1:])
+        return None, ""
+
+    def page(self, path):
+        if path == "/":
+            f = inside(self.static, self.index)
+        elif path.startswith(self.static_at) and not path.startswith("/api/"):
+            f = inside(self.static, unquote(path[len(self.static_at):]))
+        else:
+            f = None
+        return f if f is not None and f.suffix.lower() in self.types else None
+
+    def refuse(self, e, label="断り"):
+        """例外を返事にする"""
+        for t, make in self.errors.items():
+            if isinstance(e, t) and not isinstance(e, Fail):
+                e = make(e) if make else Fail(str(e), getattr(e, "status", 400))
+                break
+        if not isinstance(e, Fail):
+            text = "%s で%s: %s" % (label, "読み書きに失敗" if isinstance(e, OSError) else "思わぬ誤り", _places(e))
+            if self.on_crash and not isinstance(e, OSError):
+                self.on_crash(e, label)
+            elif applog and not isinstance(e, OSError):
+                applog.write_crash(Crash, Crash(text), None, where=label)
+            else:
+                logger.error(text)
+            e = Fail(self.messages["disk" if isinstance(e, OSError) else "broken"], 500)
+        return Reply(self.error_body(e.message, e.status, e.extra), e.status)
+
+    # ---- 起こす ----
+    def add_arguments(self, parser, port=None):
+        parser.add_argument("--port", type=int, default=self.port if port is None else port, help="待ち受ける口（ふさがっていたら次の空き。0 は空きを任せる）")
+        parser.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
+        if idle_stop:
+            idle_stop.add_argument(parser)               # --idle-minutes（既定 10。0 で止めない）
+
+    def server(self, port, app, search=True):
+        """サーバーを作る（まだ動かさない）。port がふさがっていたら次の空きを探す（search=False なら探さない）"""
+        last = None
+        for p in [port] if port == 0 or not search else range(port, min(port + PORT_TRIES, 65536)):
+            try:
+                return _Server((HOST, p), self.handler, app)
+            except OSError as e:
+                last = e
+            if os.name != "nt" and _free(p):             # 誰もいない（前のつながりの後始末の間だけ）なら、同じ口を取る
+                try:
+                    return _Server((HOST, p), self.handler, app, reuse=True)
+                except OSError as e:
+                    last = e
+        raise OSError(getattr(last, "errno", None) or errno.EADDRINUSE, "空いている口が見つからない")
+
+    def running(self, port):
+        """port から順に、もう動いているこの app を who で探す。（口, who の返した物）か None"""
+        for p in range(port, min(port + PORT_TRIES, 65536)) if port and self.who else ():
+            if _free(p):
+                return None
+            found = self.who(self, p)
+            if found:
+                return p, found
+        return None
+
+    def run(self, args, build, on_close=None, busy=None, started=None):
+        """起動から終わりまで。終了コードを返す
+        build()           app の中身を作って返す（req.app になる）。もう動いているときは呼ばない
+        on_close(app)     終わるときの片付け（途中の頼みを待ったあと）
+        busy(app)         True の間は、画面が閉じていても idle_stop で止めない
+        started(app, 口)  待ち受けを始める直前（記録など）"""
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")             # Windows のターミナルでも字が化けないように
+            except (AttributeError, ValueError):
+                pass
+        signals = _catch_signals()
+        app = httpd = None
+        built = False
+        try:
+            port, now = args.port, self.running(args.port)
+            if now and now[1].get("version") == self.version:
+                url = "http://%s:%d/" % (HOST, now[0])
+                logger.info("同じ版がもう動いているので、それを開く port=%d", now[0])
+                print("%s はもう動いています: %s" % (self.name, url), flush=True)
+                if not args.no_open:
+                    webbrowser.open(url)
+                return 0
+            if now and take_over(now[1], now[0]):
+                logger.info("前の版（%s）を終わらせて、入れ替わった", now[1].get("version"))
+                print("前に動いていた %s（%s）を終わらせて、新しく起動します。" % (self.name, now[1].get("version")), flush=True)
+            app, built = build(), True
+            try:
+                httpd = self.server(port, app)
+            except (OSError, OverflowError) as e:
+                logger.error("起動できませんでした: %s", _places(e))
+                print("起動できませんでした。ほかの app が口（ポート）を使っています。", file=sys.stderr, flush=True)
+                return 1
+            port = httpd.server_address[1]
+            if started:
+                started(app, port)
+            url = "http://%s:%d/" % (HOST, port)
+            print(self.opening % {"app": self.name, "url": url}, flush=True)       # start.command は、この 1 行の http://… を読む
+            if not args.no_open:
+                t = threading.Timer(0.4, webbrowser.open, args=(url,))
+                t.daemon = True
+                t.start()
+            minutes = getattr(args, "idle_minutes", 0)
+            if idle_stop:
+                if busy and minutes > 0:
+                    threading.Thread(target=_stay, args=(busy, app), daemon=True).start()
+                idle_stop.start(httpd, minutes)
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            for s in signals:
+                signal.signal(s, signal.SIG_IGN)         # 片付けの途中で、もう一度の合図に止められない
+            if httpd:
+                httpd.server_close()
+                httpd.wait_quiet(CLOSE_WAIT)
+            if on_close and built:
+                on_close(app)
+            logger.info("終了")
+            if applog:
+                applog.close()
+        return 0
+
+
+def _stay(busy, app):
+    while True:
+        if busy(app):
+            idle_stop.mark_seen()
+        time.sleep(2)
+
+
+def _free(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.3)
+        return s.connect_ex((HOST, port)) != 0
+
+
+def by_meta(site, port, path="/api/meta"):
+    """who の既定：path の返事の名前が同じで、置き場も同じ（前からの版には印が無いので、名前だけで見る）なら、その中身"""
+    found = _meta(port, path)
+    return found if found and found.get("app") == site.name and found["root"] in (None, site.root_id) else None
+
+
+def _meta(port, path, timeout=1.5):
+    """path の JSON（root は置き場の印）。プロキシの設定は使わない"""
+    c = http.client.HTTPConnection(HOST, port, timeout=timeout)
+    try:
+        c.request("GET", path)
+        r = c.getresponse()
+        meta = json.loads(r.read(65536).decode("utf-8")) if r.status == 200 else None
+        return dict(meta, root=r.getheader("X-App-Root")) if isinstance(meta, dict) else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    finally:
+        c.close()
+
+
+def take_over(meta, port, wait=6.0):
+    """前の版を終わらせて、口が空くのを待つ。空いたら True"""
+    pid = meta.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid == os.getpid():     # 0 と負の数は、まとまり全体への合図になる
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    end = time.monotonic() + wait
+    while time.monotonic() < end:
+        if _free(port):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _catch_signals():
+    """終わりの合図を、Ctrl+C と同じ終わり方にする"""
+    def stop(*_):
+        raise KeyboardInterrupt
+    if threading.current_thread() is not threading.main_thread():
+        return []
+    out = []
+    for name in ("SIGTERM", "SIGINT", "SIGBREAK", "SIGHUP"):
+        s = getattr(signal, name, None)
+        if s is not None and signal.getsignal(s) != signal.SIG_IGN:                 # nohup で起こしたときは、SIGHUP を無視したまま
+            signal.signal(s, stop)
+            out.append(s)
+    return out

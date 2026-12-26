@@ -12,7 +12,6 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -120,16 +119,16 @@ class ServerFeedbackTest(unittest.TestCase):
         try:
             cfg = tmp / "config.json"
             cfg.write_text(json.dumps({"data_root": "data", "online_dict": False, "feedback_repo": "o/r", "feedback_account": "acct"}))
-            server.Handler.app = app = server.App(cfg)
+            app = server.App(cfg)
             self.assertTrue((tmp / "log" / "README.txt").exists())          # 記録は config.json の隣の log/
             app.log(f"path {app.store.root}/papers/x and {Path.home()}/secret")
             feedback.send = lambda repo, acct, report: got.update(repo=repo, acct=acct, report=report) or {"number": 3, "url": "u"}
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+            srv = server.SITE.server(0, app)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             body = {"screen": "review", "comment": "c", "version": "v", "context": {"paper": f"{Path.home()}/p"},
                     "screenshot": "data:image/png;base64," + base64.b64encode(PNG).decode(), "client_log": "play log"}
             req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/api/feedback", json.dumps(body).encode(),
-                                         {"Content-Type": "application/json"})
+                                         {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{srv.server_address[1]}"})
             res = json.loads(urllib.request.urlopen(req).read())
             info = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/feedback").read())
             self.assertEqual((info["repo"], info["account"]), ("o/r", "acct"))

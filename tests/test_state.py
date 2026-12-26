@@ -11,7 +11,6 @@ import threading
 import unittest
 import urllib.request
 import zipfile
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -69,11 +68,11 @@ class ServerStateTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         cfg = self.tmp / "config.json"
         cfg.write_text(json.dumps({"data_root": "data", "online_dict": False}))
-        server.Handler.app = self.app = server.App(cfg)
+        self.app = server.App(cfg)
         self.app.start_audio = lambda pid, force=False: False
         self.app.start_translate = lambda pid, force=False: False
         self.pid = self.app.store.import_text("", TEXT)["id"]
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.srv = server.SITE.server(0, self.app)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
@@ -83,7 +82,8 @@ class ServerStateTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def post(self, path, body):
-        req = urllib.request.Request(self.base + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        req = urllib.request.Request(self.base + path, json.dumps(body).encode(),
+                                     {"Content-Type": "application/json", "Origin": self.base})
         return json.loads(urllib.request.urlopen(req).read())
 
     def get(self, path):

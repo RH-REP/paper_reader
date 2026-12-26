@@ -30,16 +30,17 @@
 | `bundle.py` | スマホへ渡す zip と、スマホから戻る記録（JSON）の形 |
 | `share.py` | 同じ Wi‑Fi のスマホへの一時的な受け渡しページ（合言葉付きのアドレス、10分で閉じる） |
 | `ai_fix_prompt.md` `tools/check_paper.py` | AI に手直しを頼むときの決まった依頼文と、手直し後の確認コマンド。画面の「AI に手直しを頼む」で「フォルダの場所 ＋ 依頼文」をコピーできる。手直し済み（`sentences.json` の `manual`）は自動の取り出し直しで上書きしない。文が変わると音声・訳を作り直す（中身の目印 `items_hash`） |
-| `server.py` | 画面と API を 127.0.0.1 で配る（標準ライブラリの `http.server`） |
+| `server.py` | 画面と API の受け口、裏の仕事（音声・訳・用語集） |
+| `web_server.py` | サーバーの土台（`dev_tools/shared_modules` の部品 web_server の写し。直すときは正本を直して写し直す）。127.0.0.1 だけで待ち、ほかのページ・ほかのプログラムからの読み書きを断る（Host・Origin・本文の種類と大きさ）。起動と終了、`GET /api/meta`（名前・版・pid） |
 | `idle_stop.py` `assets/alive.js` | 画面を閉じて 10 分で、サーバーが自分で止まる（`dev_tools/shared_modules` の部品 idle_stop の写し。直すときは正本を直して写し直す） |
-| `index.html` `assets/` | 画面（読む・復習・スマホ）。`assets/shared.js` は図への参照・しおりの戻り先・単語の分け方をスマホ版と共有する（`pwa/js/shared.js` は同じ内容の写し）。「テキストを貼り付け」、「章を編集」（見出しの &lt; &gt;・名前・前とつなぐ、文の「ここで分ける」）、論文ごとの「図・表・数式」の一覧と、大きく開く表示 |
+| `assets/`（`index.html` もこの中） | 画面（読む・復習・スマホ）。`assets/shared.js` は図への参照・しおりの戻り先・単語の分け方をスマホ版と共有する（`pwa/js/shared.js` は同じ内容の写し）。「テキストを貼り付け」、「章を編集」（見出しの &lt; &gt;・名前・前とつなぐ、文の「ここで分ける」）、論文ごとの「図・表・数式」の一覧と、大きく開く表示 |
 | `tools/` | 取り込み（`import_pdf.py`）、辞書づくり（`build_dict.py` `build_pwa_dict.py`）、架空のサンプル PDF（`make_sample_pdf.py`）、取り出し・図の切り抜きの点数（`eval_extract.py` `eval_figures.py`: 手直し済みの論文を正解として比べる） |
 
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp config.example.json config.json
 .venv/bin/python tools/build_dict.py --config config.json      # 英和辞書（EJDict-hand、約4.4MB）を取ってくる
-.venv/bin/python server.py --config config.json                # http://127.0.0.1:8796/
+.venv/bin/python server.py --config config.json                # http://127.0.0.1:8796/ をブラウザで開く（--no-open で開かない）
 ```
 
 - 必要なもの: macOS（`say` と `afconvert`）、Python 3.11 以上。OCR を使うなら Tesseract（`brew install tesseract`）。
@@ -51,7 +52,7 @@ cp config.example.json config.json
 
 **Windows の実機では確かめていない。** Mac の上で OS を差し替えたテスト（`tests/test_os_paths.py`）で、道筋の選び分けと、道具が無いときの案内だけを確かめた。
 
-- 起動: `start.command` は Mac 用。`python -m venv .venv` → `.venv\Scripts\pip install -r requirements.txt` → `.venv\Scripts\python server.py --config config.json` で動かし、`http://127.0.0.1:8796/` を開く。
+- 起動: `start.command` は Mac 用。`python -m venv .venv` → `.venv\Scripts\pip install -r requirements.txt` → `.venv\Scripts\python server.py --config config.json` で動かすと、`http://127.0.0.1:8796/` が開く。
 - 読み上げの音声: Mac の `say` の代わりに、Windows の音声合成（PowerShell の System.Speech。Windows に元からある）で WAV を作り、**ffmpeg** で m4a にする。ffmpeg（https://ffmpeg.org/download.html）を入れて PATH に足すか、環境変数 `FFMPEG`（長さを測る `ffprobe` は `FFPROBE`）に場所を書く。声は Windows に入っている英語の声から選ぶ（Ava (Premium) は Mac の声なので、無ければ最初の英語の声）。速さ（語/分）は Windows の速さ（-10〜10）に直して渡す（175 語/分を 0 とみなす。聞き比べていない）。足りないものは「音声を作れませんでした」の横に日本語で出る。
 - 和訳: 今の和訳は Mac 内蔵の翻訳（`tools/mac_translate.swift`）だけ。Windows では「この OS では和訳が使えません」と出て、英文・読み上げ・単語帳はそのまま使える。代わりの翻訳はまだ決めていない（環境変数 `PAPER_READER_TRANSLATOR` に、同じ JSON を読み書きする実行ファイルを置けば差し替えられる）。専門用語の一覧は訳なしで作られる。
 - 音声フォルダを開くボタン: Windows ではエクスプローラーで開く（ボタンの名前は「Finder で…」のまま）。
@@ -289,7 +290,7 @@ repo が公開のあいだは、送った中身（写真・論文の文・記録
 ```text
 開発側（この repo、公開 repo RH-REP/paper_reader、AGPL-3.0）
   server.py extract.py store.py audio.py translate.py lookup.py vocab.py srs.py bundle.py share.py applog.py feedback.py
-  ai_fix_prompt.md  index.html  assets/  pwa/  tools/  samples/  tests/  .github/workflows/pages.yml
+  web_server.py  ai_fix_prompt.md  assets/  pwa/  tools/  samples/  tests/  .github/workflows/pages.yml
   start.command update.command
 利用側（この repo の clone。利用データは .gitignore で除外し、外に出さない）
   <clone で届くもの>  config.json  .venv/  .bin/  backup/  log/

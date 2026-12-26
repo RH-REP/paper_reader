@@ -15,7 +15,6 @@ import tempfile
 import threading
 import unittest
 import urllib.request
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -118,8 +117,7 @@ class PromptApiTest(unittest.TestCase):
             cfg.write_text(json.dumps({"data_root": "data", "online_dict": False}))
             app = server.App(cfg)
             m = app.store.import_pdf(make_sample_pdf.make(tmp / "s.pdf"))
-            server.Handler.app = app
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+            srv = server.SITE.server(0, app)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 r = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/papers/{m['id']}/ai_prompt").read())

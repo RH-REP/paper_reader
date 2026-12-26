@@ -11,7 +11,6 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -28,8 +27,8 @@ class RegisterTest(unittest.TestCase):
         make_dict(cls.tmp / "data")
         cfg = cls.tmp / "config.json"
         cfg.write_text(json.dumps({"data_root": "data", "online_dict": False}))
-        server.Handler.app = server.App(cfg)
-        cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        app = server.App(cfg)
+        cls.srv = server.SITE.server(0, app)
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_address[1]}"
 
@@ -44,7 +43,7 @@ class RegisterTest(unittest.TestCase):
 
     def post(self, path, body):
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"})
+                                     headers={"Content-Type": "application/json", "Origin": self.base})
         return json.loads(urllib.request.urlopen(req, timeout=5).read())
 
     def test_lookup_then_register(self):

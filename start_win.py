@@ -103,7 +103,7 @@ def main(argv: list[str]) -> int:
     if port is None:
         print("8796〜8805 に空きポートがありません。")
         return 1
-    cmd = [str(py), str(HERE / "server.py"), "--port", str(port), "--config", str(config)]
+    cmd = [str(py), str(HERE / "server.py"), "--no-open", "--port", str(port), "--config", str(config)]
     return serve(cmd, f"http://{HOST}:{port}/", is_this_app, browser)
 
 

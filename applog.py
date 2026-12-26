@@ -13,6 +13,7 @@ log/
 from __future__ import annotations
 
 import faulthandler
+import logging
 import os
 import platform
 import re
@@ -79,6 +80,29 @@ def _rotate(path: Path) -> None:
             os.replace(src, path.with_name(f"{path.name}.{i}"))
 
 
+# ---- web_server.py（共通の部品）が使う口：logger・write_crash・close。書き先は、フックを入れた AppLog ----
+logger = logging.getLogger("paper_reader")
+_current: AppLog | None = None
+
+
+class _ToAppLog(logging.Handler):
+    def emit(self, record):
+        if _current:
+            _current(record.getMessage())
+
+
+def write_crash(exc_type, exc, tb, where: str = "request") -> None:
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    if _current:
+        _current.crash(where, text)
+    else:
+        logger.error(text)
+
+
+def close() -> None:
+    """1 行ごとに書いて閉じているので、することは無い"""
+
+
 class AppLog:
     """出来事を端末（terminal.log に向く）と log/server.log の両方に書く。"""
 
@@ -121,8 +145,14 @@ class AppLog:
 
     def install_hooks(self) -> None:
         """落ちたときにレポートを書く（前のフックは呼び続ける）。"""
+        global _current
         if self._fh_fault is not None:
             return
+        _current = self
+        if not logger.handlers:
+            logger.addHandler(_ToAppLog())
+            logger.setLevel(logging.INFO)
+            logger.propagate = False
         prev_sys, prev_thr = sys.excepthook, threading.excepthook
 
         def on_sys(tp, val, tb):
