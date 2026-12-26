@@ -41,60 +41,32 @@ for d in /opt/homebrew/share/tessdata /usr/local/share/tessdata; do
   if [[ -f "$d/eng.traineddata" ]]; then export TESSDATA_PREFIX="$d"; break; fi
 done
 
-PORT=""
-URL=""
-HEALTH_URL=""
-set_port_urls() {
-  PORT="$1"
-  URL="http://127.0.0.1:$PORT/"
-  HEALTH_URL="http://127.0.0.1:$PORT/api/health"
-}
-port_is_listening() { lsof -ti tcp:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
-
-select_port() {
-  local candidate
-  for candidate in {8796..8805}; do
-    set_port_urls "$candidate"
-    if curl -fsS "$HEALTH_URL" 2>/dev/null | grep -q data_root; then
-      echo "既に起動している paper_reader を見つけました（ポート $PORT）。再起動します。"
-      return
-    fi
-    if ! port_is_listening "$PORT"; then
-      echo "ポート $PORT を使います。"
-      return
-    fi
-  done
-  echo "8796-8805 に空きポートがありません。"
-  exit 1
-}
-
-stop_existing_server() {
-  local pids pid
-  pids="$(lsof -ti tcp:"$PORT" -sTCP:LISTEN 2>/dev/null || true)"
-  [[ -z "$pids" ]] && return
-  for pid in ${(f)pids}; do kill "$pid" 2>/dev/null || true; done
-  for _ in {1..30}; do
-    curl -fsS "$HEALTH_URL" >/dev/null 2>&1 || return 0
-    sleep 0.2
-  done
-}
-
-select_port
-if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then stop_existing_server; fi
-
+START_PORT="${PAPER_READER_PORT:-8796}"
 cd "$USE_DIR"
-nohup "$PYTHON_BIN" "$USE_DIR/server.py" --no-open --port "$PORT" --config "$CONFIG_FILE" >>"$LOG_FILE" 2>&1 &
-
-for _ in {1..40}; do
-  if curl -fsS "$HEALTH_URL" >/dev/null 2>&1; then
+touch "$LOG_FILE"
+SEEN="$(wc -c <"$LOG_FILE")"                     # 前の起動の分は読まない
+# 切り離して起こす。ブラウザはここで開くので、サーバーには開かせない（--no-open）。
+# 空いているポート探し・同じ版が動いていればそれを開く・前の版との入れ替えは、server.py（部品 web_server.py）がする。
+# 論文の置き場（data_root）の違う paper_reader は別の物と見て、開かず、止めもしない
+PYTHONUNBUFFERED=1 nohup "$PYTHON_BIN" "$USE_DIR/server.py" --port "$START_PORT" --config "$CONFIG_FILE" --no-open "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+SERVER_PID=$!
+# サーバーが書いた住所（http://127.0.0.1:<ポート>/）を記録から読み、paper_reader が応えるまで待つ（前の版の片付けを含めて 30 秒まで）
+for _ in {1..150}; do
+  URL="$(tail -c "+$((SEEN + 1))" "$LOG_FILE" | sed -nE 's#^paper_reader (を開いています|はもう動いています): (http://127\.0\.0\.1:[0-9]+/).*#\2#p' | tail -n 1)"
+  if [[ -n "$URL" ]] && curl -fsS --max-time 2 "${URL}api/meta" 2>/dev/null | grep -q '"app": *"paper_reader"'; then
     open "$URL"
-    echo "起動しました: $URL"
+    echo "開きました: $URL"
     echo "ログ: $LOG_FILE"
     exit 0
   fi
-  sleep 0.25
+  [[ -z "$URL" ]] && ! kill -0 "$SERVER_PID" 2>/dev/null && break
+  sleep 0.2
 done
 
-echo "サーバーが応答しませんでした。ログを確認してください: $LOG_FILE"
+if kill -0 "$SERVER_PID" 2>/dev/null; then
+  echo "サーバーが 30 秒たっても答えません（まだ動いています。pid $SERVER_PID）。ログの末尾（$LOG_FILE）:"
+else
+  echo "サーバーを起動できませんでした。ログの末尾（$LOG_FILE）:"
+fi
 tail -n 20 "$LOG_FILE" 2>/dev/null || true
 exit 1

@@ -856,7 +856,7 @@ def post_share_stop(q):
 
 SITE = web.Site("paper_reader", code_version(), HERE / "assets", [
     web.get("/index.html", lambda q: web.File(HERE / "assets" / "index.html")),
-    web.get("/api/health", lambda q: {"ok": True, "data_root": str(q.app.store.root)}),   # start.command・start_win.py が見る
+    web.get("/api/health", lambda q: {"ok": True, "data_root": str(q.app.store.root)}),   # 前からの受け口。起動口は /api/meta を見る
     web.get("/api/config", get_config),
     web.post("/api/config", post_config),
     web.get("/api/papers", get_papers),

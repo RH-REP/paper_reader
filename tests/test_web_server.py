@@ -60,7 +60,7 @@ class WebServerTest(unittest.TestCase):
 
     def test_meta_and_health(self):
         self.assertEqual(json.loads(self.ask("/api/meta")[1])["app"], "paper_reader")
-        self.assertIn("data_root", json.loads(self.ask("/api/health")[1]))      # start.command・start_win.py が見る字
+        self.assertIn("data_root", json.loads(self.ask("/api/health")[1]))
 
     def test_large_pdf_is_not_refused(self):
         """共通の上限（1 MB）より大きい PDF も受ける。中身が PDF でないので、読み終えてから 400"""

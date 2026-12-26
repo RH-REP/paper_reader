@@ -1,78 +1,38 @@
 """paper_reader を開く（Windows 用。start.command と同じ役目を、OS を選ばない Python で書いたもの）。
 
-  python start_win.py               サーバー（server.py）を立ててブラウザで開く。もう動いていれば、その画面を開く
+  python start_win.py               サーバー（server.py）を動かす。ブラウザはサーバーが開く
   python start_win.py --no-browser  ブラウザを開かない（確かめ用）
 初回は .venv を作り、requirements.txt の部品を入れる（数分かかる）。config.json が無ければ config.example.json から作る。
-ポートは 8796〜8805。start.command は動いているサーバーを立て直すが、こちらは立て直さずにその画面を開く
-（立て直すときは、サーバーのウインドウを閉じてから開き直す）。
+空いているポート探し（8796 から。環境変数 PAPER_READER_PORT で変えられる）・同じ版が動いていればそれを開く・前の版との入れ替えは、
+server.py（部品 web_server.py）がする。論文の置き場（data_root）の違う paper_reader は別の物と見て、開かず、止めもしない。
 """
 from __future__ import annotations
 
 import os
 import shutil
-import socket
 import subprocess
 import sys
-import time
-import urllib.request
-import webbrowser
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-HOST = "127.0.0.1"
-PORTS = range(8796, 8806)
+PORT = 8796
 
 
-def is_open(port: int) -> bool:
-    """その口で何かが待ち受けているか（つないで確かめる。Windows では bind では確かめにならない）"""
-    with socket.socket() as s:
-        s.settimeout(0.5)
-        return s.connect_ex((HOST, port)) == 0
-
-
-def fetch(url: str, timeout: float = 2.0) -> str | None:
-    try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
-            return r.read(200_000).decode("utf-8", "replace")
-    except (OSError, ValueError):
-        return None
-
-
-def show(url: str, browser: bool) -> None:
-    print(f"開きました: {url}" if browser else f"動いています: {url}")
-    if browser:
-        webbrowser.open(url)
-
-
-def serve(cmd: list[str], url: str, check, browser: bool) -> int:
-    """サーバーをこのウインドウで動かし、応えたらブラウザで開く。止めるのは Ctrl+C かウインドウを閉じる"""
+def serve(cmd: list[str]) -> int:
+    """サーバーをこのウインドウで動かし、終わるまで待つ。止めるのは Ctrl+C かウインドウを閉じる"""
     proc = subprocess.Popen(cmd, cwd=str(HERE))
     try:
-        for _ in range(100):
-            if proc.poll() is not None:
-                print("サーバーが起きませんでした。上のメッセージを確かめてください。")
-                return proc.returncode or 1
-            if check(url):
-                show(url, browser)
-                break
-            time.sleep(0.2)
-        else:
-            print("サーバーが応答しませんでした。")
-            proc.terminate()
-            return 1
-        print("止めるときは、このウインドウで Ctrl+C を押すか、ウインドウを閉じます。")
         return proc.wait()
-    except KeyboardInterrupt:
-        proc.terminate()
+    except KeyboardInterrupt:                    # Ctrl+C はサーバーにも届く。片付けを待つ
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
         return 0
 
 
 def venv_python(venv: Path) -> Path:
     return venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-
-
-def is_this_app(url: str) -> bool:
-    return "data_root" in (fetch(url.rstrip("/") + "/api/health") or "")
 
 
 def main(argv: list[str]) -> int:
@@ -89,22 +49,9 @@ def main(argv: list[str]) -> int:
         print("初回の準備: .venv を作って部品を入れます（数分かかります）。")
         subprocess.check_call([sys.executable, "-m", "venv", str(HERE / ".venv")])
         subprocess.check_call([str(py), "-m", "pip", "install", "-q", "-r", str(HERE / "requirements.txt")])
-    port = None
-    for p in PORTS:
-        url = f"http://{HOST}:{p}/"
-        if is_open(p):
-            if is_this_app(url):
-                print("もう動いています。")
-                show(url, browser)
-                return 0
-            continue
-        port = p
-        break
-    if port is None:
-        print("8796〜8805 に空きポートがありません。")
-        return 1
-    cmd = [str(py), str(HERE / "server.py"), "--no-open", "--port", str(port), "--config", str(config)]
-    return serve(cmd, f"http://{HOST}:{port}/", is_this_app, browser)
+    print("サーバーを動かします。止めるときは、このウインドウで Ctrl+C を押すか、ウインドウを閉じます。", flush=True)
+    cmd = [str(py), str(HERE / "server.py"), "--port", os.environ.get("PAPER_READER_PORT") or str(PORT), "--config", str(config)]
+    return serve(cmd if browser else cmd + ["--no-open"])
 
 
 if __name__ == "__main__":
