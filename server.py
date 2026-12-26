@@ -922,7 +922,8 @@ def main(argv=None):
                                       "feedback_repo": app.cfg["feedback_repo"]})
         app.resume_pending()
 
-    return SITE.run(a, build, started=started)
+    # もう動いている自分は、論文の置き場で見分ける（--config が違っても、中の data_root が同じなら同じ物）
+    return SITE.run(a, build, started=started, home=load_config(a.config)["data_root"])
 
 
 if __name__ == "__main__":

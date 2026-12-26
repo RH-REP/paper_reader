@@ -31,7 +31,7 @@
 | `share.py` | 同じ Wi‑Fi のスマホへの一時的な受け渡しページ（合言葉付きのアドレス、10分で閉じる） |
 | `ai_fix_prompt.md` `tools/check_paper.py` | AI に手直しを頼むときの決まった依頼文と、手直し後の確認コマンド。画面の「AI に手直しを頼む」で「フォルダの場所 ＋ 依頼文」をコピーできる。手直し済み（`sentences.json` の `manual`）は自動の取り出し直しで上書きしない。文が変わると音声・訳を作り直す（中身の目印 `items_hash`） |
 | `server.py` | 画面と API の受け口、裏の仕事（音声・訳・用語集） |
-| `web_server.py` | サーバーの土台（`dev_tools/shared_modules` の部品 web_server の写し。直すときは正本を直して写し直す）。127.0.0.1 だけで待ち、ほかのページ・ほかのプログラムからの読み書きを断る（Host・Origin・本文の種類と大きさ）。起動と終了、`GET /api/meta`（名前・版・pid） |
+| `web_server.py` | サーバーの土台（`dev_tools/shared_modules` の部品 web_server の写し。直すときは正本を直して写し直す）。127.0.0.1 だけで待ち、ほかのページ・ほかのプログラムからの読み書きを断る（Host・Origin・本文の種類と大きさ）。起動と終了、`GET /api/meta`（名前・版・pid）。もう動いている自分は、論文の置き場（`config.json` の `data_root`）で見分け、置き場が違えば開かず、終わらせもしない（`tests/test_two_records.py`） |
 | `idle_stop.py` `assets/alive.js` | 画面を閉じて 10 分で、サーバーが自分で止まる（`dev_tools/shared_modules` の部品 idle_stop の写し。直すときは正本を直して写し直す） |
 | `assets/`（`index.html` もこの中） | 画面（読む・復習・スマホ）。`assets/shared.js` は図への参照・しおりの戻り先・単語の分け方をスマホ版と共有する（`pwa/js/shared.js` は同じ内容の写し）。「テキストを貼り付け」、「章を編集」（見出しの &lt; &gt;・名前・前とつなぐ、文の「ここで分ける」）、論文ごとの「図・表・数式」の一覧と、大きく開く表示 |
 | `tools/` | 取り込み（`import_pdf.py`）、辞書づくり（`build_dict.py` `build_pwa_dict.py`）、架空のサンプル PDF（`make_sample_pdf.py`）、取り出し・図の切り抜きの点数（`eval_extract.py` `eval_figures.py`: 手直し済みの論文を正解として比べる） |

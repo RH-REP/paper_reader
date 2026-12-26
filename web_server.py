@@ -46,18 +46,34 @@
 #   {型: 例外 → Fail の関数} なら、番号と字を app が決める。OSError なども替えられる）
 #   思わぬ例外: 500 と決まった字を返し、applog.write_crash に、中身を除いて渡す。渡し方を替えるなら on_crash=関数 (例外, 受け口の名前)
 #
-# もう動いている自分の見分け方は、/api/meta の返事（既定。置き場の違う同じ名前の app は、別の物と見る）。
+# もう動いている自分の見分け方は、/api/meta の返事（既定。置き場の違う同じ名前の app は、別の物と見る＝開かない・止めない）。
+#   run(args, build, home=記録の置き場)     記録の置き場で見分ける。引数を読んだあとに決まるなら、ここで渡す（Site(home=) でも同じ）
+#   home を書かないとき                     app のフォルダと、既定から変えた引数（--data-dir・--config など。--port・--no-open・--idle-minutes は除く）で見分ける。
+#                                          環境変数や設定ファイルの中身で記録の置き場が変わる app は、それでは分からないので home を必ず書く
 #   who=関数 (site, 口) → {"version": …, "pid": …} か None   app が自分で見分ける
 #   who=None                               二重起動を見ない（ふさがっていたら次の口で開く）
+# 口の探し方:
+#   run(args, build, search=False)         次の口を探さない。決めた口がふさがっていたら、終了コード 1 で終わる
+#   run(args, build, avoid=(4260,))        その口では開かない。そこで動いている物も、見ない・止めない（試しの画面が本番の口に入らないように）
 #
 # 前の試験が make_server(0, app) などを使うときは、app に薄い入り口を残せる:
 #   def make_server(port, app, search=True): return SITE.server(port, app, search)      # httpd.server_address・httpd.app が使える
 #
 # ゆるめるとき（既定がいちばん固い。app の側に、わけと一緒に書く）:
 #   types={".zip": "application/zip"}      画面のファイルとして出してよい種類を足す
+#   hidden=True                            . で始まる物とその下も出す（人のフォルダをそのまま見せる app だけ）。.git とその下は、つづりを変えても・リンクでも断る
+#   unknown=True                           種類を決めていないファイルも出す。中身は開かず、保存になる（application/octet-stream ＋ attachment ＋ nosniff）
+#                                          hidden と unknown を両方書くと .env なども出る。app のフォルダでなく、人に見せると決めたフォルダにだけ使う
 #   allow_no_origin=True                   Origin の無い書き込み（ほかのプログラムや curl から）を受ける。ブラウザはいつも付けるので、ふつうは要らない
 #   get(道筋, 関数, local_apps=True)       その受け口だけ、この機械のほかの app の画面（127.0.0.1・localhost のほかの口）からも読ませる
 #   max_body=…・limit=…                    本文の上限（既定 1 MB）
+#
+# 人のフォルダの中の HTML を、script の動く形で開かせるとき：app の画面と同じ口で出さない。同じ口だと、その script が app の受け口
+# （保存・削除など）を、自分の画面と同じに呼べて、Origin の確認が効かない。CSP を場所ごとにゆるめても同じ（同じ口のほかの画面を開いて使える）ので、
+# その指定は作っていない。受け口の無い Site をもう 1 つ、別の口で動かす。ブラウザは別のページとして扱う:
+#   FILES = web.Site("app_files", APP_VERSION, フォルダ, [], csp=…, static_at="/", hidden=True, unknown=True)     # 名前は app と違う物
+#   def build(): files = FILES.beside(8850); …                 # files.url（"http://127.0.0.1:8850/"）を画面に渡して、リンクの先にする
+#   SITE.run(args, build, on_close=lambda app: files.stop())     # 終わるとき
 from __future__ import annotations
 
 import errno
@@ -166,19 +182,32 @@ def _name_download(headers, name):
         headers["Content-Disposition"] = 'attachment; filename="%s"' % name if plain else "attachment; filename*=UTF-8''" + quote(name, safe="")
 
 
-def inside(root, rel):
-    """root の中の、rel（URL の道筋の残り。%xx は戻してから渡す）のファイル。外に出る道・. で始まる物・無い物は None"""
+def inside(root, rel, hidden=False):
+    """root の中の、rel（URL の道筋の残り。%xx は戻してから渡す）のファイル。外に出る道・. で始まる物・無い物は None。
+    hidden=True なら . で始まる物も返す（.. と、.git とその下は None のまま）"""
     if "\\" in rel or "\x00" in rel or ":" in rel:       # : は Windows の別のドライブと、ファイルの裏の流れ
         return None
     parts = [p for p in rel.split("/") if p not in ("", ".")]
-    if not parts or any(p.startswith(".") for p in parts):
+    if not parts or ".." in parts or (not hidden and any(p.startswith(".") for p in parts)):
         return None
     try:
         base = Path(root).resolve()
         target = base.joinpath(*parts).resolve()         # 外を指すリンクも、ここで外と分かる
-        return target if base in target.parents and target.is_file() else None
+        if base not in target.parents or not target.is_file():
+            return None
+        return None if hidden and (_in_git(base, base.joinpath(*parts)) or _in_git(base, target)) else target
     except (OSError, ValueError):                        # 長すぎる名前など
         return None
+
+
+def _in_git(base, path):
+    """base の下の path が、.git かその下か。字でなく物で比べる（.GIT のような別のつづりも同じ物になる機械がある）"""
+    while path != base:
+        git = path.parent / ".git"
+        if path.name.lower() == ".git" or (git.exists() and path.samefile(git)):
+            return True
+        path = path.parent
+    return False
 
 
 class _Route:
@@ -492,7 +521,8 @@ class _Handler(BaseHTTPRequestHandler):
             f = None if write else site.page(path)
             if f is None:
                 raise Fail(site.messages["none"], 404)
-            return File(f, site.types[f.suffix.lower()]), self._drain_left > 0
+            kind = site.types.get(f.suffix.lower())
+            return File(f, kind, download=None if kind else f.name), self._drain_left > 0
         self._label = found.path if found else "/api/alive"
         length = self._length(write)
         if length > ((found.limit if found else None) or site.max_body):
@@ -569,6 +599,11 @@ class _Server(ThreadingHTTPServer):
         while self._busy > 0 and time.monotonic() < end:
             time.sleep(0.02)
 
+    def stop(self):
+        """beside() で動かした物を終わらせる"""
+        self.shutdown()
+        self.server_close()
+
     def handle_error(self, request, client_address):
         e = sys.exc_info()[1]
         if not isinstance(e, (ConnectionError, socket.timeout)):
@@ -577,11 +612,11 @@ class _Server(ThreadingHTTPServer):
 
 class Site:
     def __init__(self, name, version, static, routes, csp=..., port=8000, static_at="/static/", index="index.html", errors=(), max_body=MAX_BODY, types=None,
-                 allow_no_origin=False, who=..., on_crash=None, error_body=None, messages=None, home=None, opening="%(app)s を開いています: %(url)s"):
+                 allow_no_origin=False, who=..., on_crash=None, error_body=None, messages=None, home=None, opening="%(app)s を開いています: %(url)s", hidden=False, unknown=False):
         """static      画面のフォルダ。/ は index、static_at の下がフォルダの中（static_at="/" なら、フォルダがそのまま見える）
         error_body  誤りの返事の形を変える (文, 状態, ほかの欄) → dict。既定 {"error": 文, …}
         messages    断りの文を変える（MESSAGES の鍵）
-        home        app の置き場（既定は static の 1 つ上）。置き場の違う同じ名前の app を見分ける
+        home        記録の置き場。置き場の違う同じ名前の app を見分ける（書かなければ、static の 1 つ上と、run の引数で見分ける）
         opening     起動したときに出す 1 行（%(app)s・%(url)s）"""
         self.name, self.version, self.static, self.port, self.index = name, str(version), Path(static), port, index
         if csp is ...:
@@ -590,11 +625,13 @@ class Site:
             raise ValueError("画面のフォルダが無い")
         self.static_at, self.max_body = "/" + static_at.strip("/") + "/" if static_at.strip("/") else "/", max_body
         self.allow_no_origin, self.who, self.on_crash, self.opening = allow_no_origin, by_meta if who is ... else who, on_crash, opening
+        self.hidden, self.unknown = hidden, unknown
         self.error_body = error_body or (lambda message, status, extra: dict({"error": message}, **extra))
         self.errors = errors if isinstance(errors, dict) else {t: None for t in errors}
         self.types = dict(TYPES, **{k.lower(): v for k, v in (types or {}).items()})
         self.messages = dict(MESSAGES, **(messages or {}))
-        self.root_id = hashlib.sha256(str(Path(home or self.static.parent).resolve()).encode("utf-8")).hexdigest()[:12]
+        self.home, self.parser = home, None
+        self.root_id = _mark(home or self.static.parent)
         self.exact, self.under = {}, []
         routes = list(routes)
         if not any(r.method == "GET" and r.path == "/api/meta" for r in routes):
@@ -639,10 +676,10 @@ class Site:
         if path == "/":
             f = inside(self.static, self.index)
         elif path.startswith(self.static_at) and not path.startswith("/api/"):
-            f = inside(self.static, unquote(path[len(self.static_at):]))
+            f = inside(self.static, unquote(path[len(self.static_at):]), self.hidden)
         else:
             f = None
-        return f if f is not None and f.suffix.lower() in self.types else None
+        return f if f is not None and (self.unknown or f.suffix.lower() in self.types) else None
 
     def refuse(self, e, label="断り"):
         """例外を返事にする"""
@@ -662,18 +699,33 @@ class Site:
         return Reply(self.error_body(e.message, e.status, e.extra), e.status)
 
     # ---- 起こす ----
+    def _identify(self, args, home):
+        """見分けの印を決める。home が無ければ、app のフォルダと、既定から変えた引数で"""
+        if home or self.home:
+            self.root_id = _mark(home or self.home)
+            return
+        given = {k: _place(v) for k, v in vars(args).items() if k not in ("port", "no_open", "idle_minutes")}
+        if self.parser:
+            given = {k: v for k, v in given.items() if v != _place(self.parser.get_default(k))}
+        self.root_id = _mark(self.static.parent, given)
+
     def add_arguments(self, parser, port=None):
+        self.parser = parser
         parser.add_argument("--port", type=int, default=self.port if port is None else port, help="待ち受ける口（ふさがっていたら次の空き。0 は空きを任せる）")
         parser.add_argument("--no-open", action="store_true", help="ブラウザを開かない")
         if idle_stop:
             idle_stop.add_argument(parser)               # --idle-minutes（既定 10。0 で止めない）
 
-    def server(self, port, app, search=True):
-        """サーバーを作る（まだ動かさない）。port がふさがっていたら次の空きを探す（search=False なら探さない）"""
+    def server(self, port, app, search=True, avoid=()):
+        """サーバーを作る（まだ動かさない）。port がふさがっていたら次の空きを探す（search=False なら探さない）。avoid の口は使わない"""
         last = None
-        for p in [port] if port == 0 or not search else range(port, min(port + PORT_TRIES, 65536)):
+        for p in [0] * (1 + len(avoid)) if port == 0 else _ports(port, search, avoid):
             try:
-                return _Server((HOST, p), self.handler, app)
+                httpd = _Server((HOST, p), self.handler, app)
+                if httpd.server_port not in avoid:
+                    return httpd
+                httpd.server_close()                     # 空きを任せたら、避ける口が当たった
+                continue
             except OSError as e:
                 last = e
             if os.name != "nt" and _free(p):             # 誰もいない（前のつながりの後始末の間だけ）なら、同じ口を取る
@@ -683,9 +735,20 @@ class Site:
                     last = e
         raise OSError(getattr(last, "errno", None) or errno.EADDRINUSE, "空いている口が見つからない")
 
-    def running(self, port):
+    def beside(self, port, app=None):
+        """app の本体の横で、別の口で動かす（build の中で呼ぶ）。返す物の url が開く場所、stop() で終わる。
+        入れ替えで前の自分がまだ口を持っていたら、離すのを待って同じ口を取る（口が変わると、画面に覚えた物が別になる）"""
+        end = time.monotonic() + 6
+        while port and time.monotonic() < end and not _free(port) and by_meta(self, port):
+            time.sleep(0.1)
+        httpd = self.server(port, app)
+        httpd.url = "http://%s:%d/" % (HOST, httpd.server_address[1])
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        return httpd
+
+    def running(self, port, search=True, avoid=()):
         """port から順に、もう動いているこの app を who で探す。（口, who の返した物）か None"""
-        for p in range(port, min(port + PORT_TRIES, 65536)) if port and self.who else ():
+        for p in _ports(port, search, avoid) if port and self.who else ():
             if _free(p):
                 return None
             found = self.who(self, p)
@@ -693,22 +756,26 @@ class Site:
                 return p, found
         return None
 
-    def run(self, args, build, on_close=None, busy=None, started=None):
+    def run(self, args, build, on_close=None, busy=None, started=None, home=None, search=True, avoid=()):
         """起動から終わりまで。終了コードを返す
         build()           app の中身を作って返す（req.app になる）。もう動いているときは呼ばない
         on_close(app)     終わるときの片付け（途中の頼みを待ったあと）
         busy(app)         True の間は、画面が閉じていても idle_stop で止めない
-        started(app, 口)  待ち受けを始める直前（記録など）"""
+        started(app, 口)  待ち受けを始める直前（記録など）
+        home              記録の置き場（もう動いている自分の見分け）
+        search=False      次の口を探さない。avoid=(口, …) その口では開かない"""
         for stream in (sys.stdout, sys.stderr):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")             # Windows のターミナルでも字が化けないように
             except (AttributeError, ValueError):
                 pass
+        how = dict({} if search else {"search": False}, **({"avoid": tuple(avoid)} if avoid else {}))    # 書いたときだけ渡す（server を上書きしている app のため）
+        self._identify(args, home)
         signals = _catch_signals()
         app = httpd = None
         built = False
         try:
-            port, now = args.port, self.running(args.port)
+            port, now = args.port, self.running(args.port, **how)
             if now and now[1].get("version") == self.version:
                 url = "http://%s:%d/" % (HOST, now[0])
                 logger.info("同じ版がもう動いているので、それを開く port=%d", now[0])
@@ -721,7 +788,7 @@ class Site:
                 print("前に動いていた %s（%s）を終わらせて、新しく起動します。" % (self.name, now[1].get("version")), flush=True)
             app, built = build(), True
             try:
-                httpd = self.server(port, app)
+                httpd = self.server(port, app, **how)
             except (OSError, OverflowError) as e:
                 logger.error("起動できませんでした: %s", _places(e))
                 print("起動できませんでした。ほかの app が口（ポート）を使っています。", file=sys.stderr, flush=True)
@@ -755,6 +822,23 @@ class Site:
             if applog:
                 applog.close()
         return 0
+
+
+def _ports(port, search, avoid):
+    return [p for p in (range(port, min(port + PORT_TRIES, 65536)) if search else (port,)) if p not in avoid]
+
+
+def _place(v):
+    """引数の値を、比べる字にする。場所かもしれない字は、今いるフォルダからの道筋にそろえる"""
+    if isinstance(v, (list, tuple)):
+        return [_place(x) for x in v]
+    return str(Path(v).expanduser().resolve()) if isinstance(v, (str, Path)) and str(v) else repr(v)
+
+
+def _mark(home, given=None):
+    """置き場の印（置き場そのものは、外に出さない）"""
+    text = _place(home) + (json.dumps(given, sort_keys=True, ensure_ascii=False) if given else "")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def _stay(busy, app):
