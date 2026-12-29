@@ -290,7 +290,7 @@ repo が公開のあいだは、送った中身（写真・論文の文・記録
 
 ```text
 開発側（この repo、公開 repo RH-REP/paper_reader、AGPL-3.0）
-  server.py extract.py store.py audio.py translate.py lookup.py vocab.py srs.py bundle.py share.py applog.py feedback.py
+  server.py extract.py store.py audio.py translate.py lookup.py vocab.py srs.py bundle.py share.py app_log.py applog.py feedback.py
   web_server.py  ai_fix_prompt.md  assets/  pwa/  tools/  samples/  tests/  .github/workflows/pages.yml
   start.command update.command
 利用側（この repo の clone。利用データは .gitignore で除外し、外に出さない）

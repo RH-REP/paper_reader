@@ -91,7 +91,7 @@ def reveal_folder(path: Path):
 
 import aifix  # noqa: E402
 import feedback  # noqa: E402
-from applog import AppLog, code_version, scrub  # noqa: E402
+from app_log import AppLog, code_version, scrub  # noqa: E402
 import audio  # noqa: E402
 import bundle  # noqa: E402
 import figures  # noqa: E402
