@@ -31,6 +31,8 @@
 #   csp={}                                 「!」の送り先も無い、いちばん固い形
 #   csp={"connect-src": [web.ISSUE_HUB, "http://…"]}   いちばん固い形に足す
 #   inline_style=False                     その場の <style> と style="…" も断る（csp と一緒に書く）。dialog.js・feedback.js など、<style> を足す部品を使う app では使えない
+#   csp_narrow={"default-src": ["'none'"], "img-src": ["'self'", "data:"]}   csp の形より狭くする（csp と一緒に書く）。書いた種類だけを、その並びに置き換える。
+#                                          [] は 'none'。元の並びに無い語を書くなど、1 か所でも広がる書き方は、起動で止まる
 #   PDF（application/pdf）の返事だけは、frame-ancestors が 'self' になる（自分の画面の枠の中で見せられるように）。関数が自分で CSP を書いた返事は、そのまま
 #   csp=None                               送らない（今まで送っていない app を、動きを変えずに組み替えるとき）
 #
@@ -39,8 +41,10 @@
 #   post(道筋, 関数, body="json", limit=None)         書き換える。body に "application/pdf" などを書くと、本文は req.read() で受ける
 #                                                     empty=False 空の本文も、種類と中身を見て断る（既定は {} と読む）
 #                                                     check_type=False Content-Type を見ない（Origin の確認だけが頼りになる）
+#                                                     wait=秒 本文の次の字を待つ秒（既定 30。長くても 600）。大きいファイルを遅いディスクから受ける受け口だけに書く
 #   route("PUT", 道筋, 関数, …)                       ほかの方法（書き換える頼みとして扱う）
 #   meta(more=None, local_apps=False)                 /api/meta に欄を足す・ほかの app の画面にも読ませるときだけ書く。more は (req) → dict
+#   program(道筋, 関数, key=(頭の行, 鍵), …)           画面でないプログラム（起動口・MCP の道具など）だけが呼ぶ受け口。画面からは呼べない（下の「プログラム専用」）
 #   raw(道筋, 関数)                                   守りを通したあと、req.handler（BaseHTTPRequestHandler）で app が自分で返す。
 #                                                     例: web.raw("/api/ai/*", lambda req: req.app.ai.handle(req.handler))
 #   関数の返す物: dict・list・None（{} になる）か Reply(中身, 状態, type=, headers=, download=) か File(場所)
@@ -50,6 +54,18 @@
 #     本文は渡さない。受け口の無い道筋は "画面のファイル"、Host の断りは "断り"。文は、app が Fail に書いた字のまま
 #   思わぬ例外: 500 と決まった字を返し、applog.write_crash に、中身を除いて渡す。渡し方を替えるなら on_crash=関数 (例外, 受け口の名前)
 #
+# プログラム専用の受け口：ほかの受け口は、Origin の無い書き込みを断る。それを app 全体でゆるめず（allow_no_origin）、決めた受け口だけを、鍵を持つプログラムに開く:
+#   web.program("/claude/read", 関数, key=("X-Claude-Key", lambda app: app.claude_key))       # 鍵は字か、app を受けて字を返す関数
+#   - 通すのは、Host が手元の物で、ブラウザの付ける頭の行（Origin・Referer・Cookie・Sec- で始まる物）が 1 つも無く、鍵の頭の行が 1 つだけあって合うとき。
+#     ほかは全部 403。Node の fetch は Sec-Fetch-Mode を付けるので通らない（http.request を使う）。
+#   - 鍵の字が空なら、起動で止まる。関数の返した物が空・字でないときは、いつも断る。頭の行の名前は X- で始める。
+#   - 鍵を作る・置く・替えるのは app。当てられない字にする（secrets.token_urlsafe(32) など）。部品は、返事にも記録にも書かない。
+#   - method="GET" なら読む受け口。body・limit・empty・check_type・wait は post と同じ。
+#
+# 終わり方: 新しい頼みを受けるのをやめる → on_stopping(app) → 途中の頼みを待つ（3 秒まで）→ on_close(app)
+#   run(args, build, close, on_stopping=関数)   待つ前にすぐ止めたい事（見せるのをやめる、など）を書く。1 回だけ呼ぶ。中で誤りが出ても、終わる手順は続く。
+#                                          途中の頼みはまだ動いているので、そこで使う物（保存先など）は片付けない。片付けは on_close に書く
+#
 # もう動いている自分の見分け方は、/api/meta の返事（既定。置き場の違う同じ名前の app は、別の物と見る＝開かない・止めない）。
 #   run(args, build, home=記録の置き場)     記録の置き場で見分ける。引数を読んだあとに決まるなら、ここで渡す（Site(home=) でも同じ）
 #   home を書かないとき                     app のフォルダと、既定から変えた引数（--data-dir・--config など。--port・--no-open・--idle-minutes は除く）で見分ける。
@@ -58,6 +74,9 @@
 #   who=None                               二重起動を見ない（ふさがっていたら次の口で開く）
 # 口の探し方:
 #   run(args, build, search=False)         次の口を探さない。決めた口がふさがっていたら、終了コード 1 で終わる
+#   run(args, build, page=関数)             開く住所を app が決める（1 回だけ使える券の付いた住所など）。関数は (口, app) を受け、"/open?t=…" のように / で始まる道筋を返す。
+#                                          もう動いている自分を開くときも呼ぶ。そのとき app は None（動いている方に、app が program の受け口で聞く）。
+#                                          開くのは、いつも自分の口。道筋は画面にも記録にも出さない。--no-open のときは呼ばない（起動口 launch では "server_opens": true と書く）
 #   run(args, build, avoid=(4260,))        その口では開かない。そこで動いている物も、見ない・止めない（試しの画面が本番の口に入らないように）
 #
 # 前の試験が make_server(0, app) などを使うときは、app に薄い入り口を残せる:
@@ -85,14 +104,17 @@
 #   web.get("/api/file/*", 関数, sandbox_parts=True)       # 関数は inside(フォルダ, req.rest) の File を返し、.html・.svg に sandbox を付ける
 #   - sandbox を付けた返事は、/api/file/~<札>/… へ開き直す。札は起動ごとに変わる当てられない字。隣のファイルは相対の道筋なので、札を引き継ぐ。
 #     関数の req.rest には、札を入れない。
-#   - 札の付いた住所からの GET だけ、画像・CSS・JS・フォントの返事を渡す。HTML・JSON・PDF・動画と、fetch・枠・リンクでの読み取り、書き込みは断る。
+#   - 札の付いた住所からの GET だけ、画像・CSS・JS・フォントの返事を渡す。HTML・JSON・PDF・動画と、fetch・枠での読み取り、書き込みは断る。
+#   - 隣へのリンクは、クリックするとタブで開く（元の HTML から中身は読めない）。開くのは、sandbox を付けた HTML・SVG（allow-same-origin のある物は断る）と、
+#     PDF・字（text/plain）・画像。sandbox を付け忘れた HTML・SVG とほかの種類は断る。target="_blank" は、関数が付けた sandbox に allow-popups があるときだけ動く。
 #   - よそのサイトから読める範囲：札を知らなければ、広がらない。札を知るのは、開いた HTML の中の script だけ。その script が外へ送る（sandbox は、外への
 #     送信を止めない）と、送り先のサイトは、app が終わるまで、この受け口の画像・CSS・JS・フォントを読める。
-#   - / で始まる道筋・../ で受け口の外に出る道筋の隣のファイルは、札を引き継げないので読めない。HTML の中の、隣の HTML へのリンクも断る。
+#   - / で始まる道筋・../ で受け口の外に出る道筋の隣のファイルは、札を引き継げないので読めない。リンクも同じ。
 from __future__ import annotations
 
 import errno
 import hashlib
+import hmac
 import http.client
 import json
 import logging
@@ -126,7 +148,8 @@ HOST = "127.0.0.1"
 ISSUE_HUB = "http://127.0.0.1:8934"        # 「!」の対話の送り先（feedback.js の既定）
 PORT_TRIES = 50
 MAX_BODY = 1024 * 1024
-BODY_WAIT = 30.0                           # 本文の次の字を待つ秒
+BODY_WAIT = 30.0                           # 本文の次の字を待つ秒（受け口ごとに変えるなら wait=）
+MAX_WAIT = 600.0                           # wait= の上限。待ち続ける形は作らない
 CLOSE_WAIT = 3.0                           # 終わるとき、途中の頼みを待つ秒
 CHUNK = 256 * 1024
 JSON_TYPE = "application/json; charset=utf-8"
@@ -143,10 +166,12 @@ CSP = {"default-src": ["'self'"], "script-src": ["'self'"], "style-src": ["'self
        "connect-src": ["'self'"], "object-src": ["'none'"], "base-uri": ["'none'"], "form-action": ["'self'"], "frame-ancestors": ["'none'"]}
 CSP_BANG = {"connect-src": [ISSUE_HUB]}
 CSP_MORE = ("font-src", "media-src", "worker-src", "frame-src", "child-src", "manifest-src")
+CSP_NEXT = {"worker-src": ("child-src", "script-src"), "frame-src": ("child-src",)}      # 書いていない種類が、default-src の前に従う種類
 MESSAGES = {
     "host": "この画面は、この機械のブラウザからだけ開けます。",
     "read": "ほかのページからは読めません。",
     "write": "ほかのページからの書き込みは受け付けません。",
+    "program": "この受け口は、画面からは使えません。",
     "none": "そのページはありません。",
     "length": "書き込みの長さが分かりません。",
     "large": "一度に送る量が多すぎます。",
@@ -229,9 +254,12 @@ def _in_git(base, path):
 
 
 class _Route:
-    def __init__(self, method, path, fn, body="json", limit=None, raw=False, empty=True, check_type=True, local_apps=False, sandbox_parts=False):
+    def __init__(self, method, path, fn, body="json", limit=None, raw=False, empty=True, check_type=True, local_apps=False, sandbox_parts=False, wait=None, key=None):
         self.method, self.path, self.fn, self.body, self.limit, self.raw = method.upper(), path, fn, body, limit, raw
         self.empty, self.check_type, self.local_apps, self.sandbox_parts = empty, check_type, local_apps, sandbox_parts
+        self.wait, self.key = wait, key
+        if wait is not None and (isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 < wait <= MAX_WAIT):
+            raise ValueError("wait は、0 より大きく %d までの秒：%s" % (MAX_WAIT, path))
         if not path.startswith("/") or "?" in path or "*" in path.removesuffix("/*"):
             raise ValueError("道筋の書き方が違う：%s" % path)
         if path == "/api/alive":
@@ -244,18 +272,36 @@ def get(path, fn, local_apps=False, sandbox_parts=False):
     return _Route("GET", path, fn, local_apps=local_apps, sandbox_parts=sandbox_parts)
 
 
-def post(path, fn, body="json", limit=None, empty=True, check_type=True):
-    return _Route("POST", path, fn, body, limit, empty=empty, check_type=check_type)
+def post(path, fn, body="json", limit=None, empty=True, check_type=True, wait=None):
+    return _Route("POST", path, fn, body, limit, empty=empty, check_type=check_type, wait=wait)
 
 
-def route(method, path, fn, body="json", limit=None, empty=True, check_type=True):
+def route(method, path, fn, body="json", limit=None, empty=True, check_type=True, wait=None):
     if method.upper() in ("GET", "HEAD"):
         raise ValueError("読む受け口は get で書く")
-    return _Route(method, path, fn, body, limit, empty=empty, check_type=check_type)
+    return _Route(method, path, fn, body, limit, empty=empty, check_type=check_type, wait=wait)
 
 
-def raw(path, fn, limit=None):
-    return _Route("*", path, fn, None, limit, raw=True)
+def program(path, fn, key, method="POST", body="json", limit=None, empty=True, check_type=True, wait=None):
+    """画面でないプログラムだけが呼ぶ受け口。key は (頭の行の名前, 鍵の字か、app を受けて鍵の字を返す関数)"""
+    try:
+        name, value = key
+    except (TypeError, ValueError):
+        raise ValueError("key は (頭の行の名前, 鍵) で書く：%s" % path) from None
+    if not isinstance(name, str) or not re.fullmatch(r"[Xx]-[A-Za-z0-9-]+", name):
+        raise ValueError("鍵の頭の行の名前は X- で始める：%s" % path)
+    if not callable(value) and not _key_ok(value):
+        raise ValueError("鍵が空か、頭の行に書けない字がある：%s" % path)
+    return _Route(method, path, fn, body, limit, empty=empty, check_type=check_type, wait=wait, key=(name, value))
+
+
+def _key_ok(value):
+    """鍵に使える字か（空・空白・頭の行に書けない字は使えない）"""
+    return isinstance(value, str) and re.fullmatch(r"[!-~]+", value) is not None
+
+
+def raw(path, fn, limit=None, wait=None):
+    return _Route("*", path, fn, None, limit, raw=True, wait=wait)
 
 
 def meta(more=None, local_apps=False, path="/api/meta"):
@@ -272,8 +318,8 @@ def meta(more=None, local_apps=False, path="/api/meta"):
 class _Body:
     """本文。決めた長さより先（次の頼み）は読ませない"""
 
-    def __init__(self, handler, length):
-        self.handler, self.file, self.left = handler, handler.rfile, length
+    def __init__(self, handler, length, wait=None):
+        self.handler, self.file, self.left, self.wait = handler, handler.rfile, length, wait or BODY_WAIT
 
     def read(self, n=-1):
         out = b""
@@ -288,7 +334,7 @@ class _Body:
 
     def _some(self, fn, n):
         sock = self.handler.connection
-        sock.settimeout(BODY_WAIT)
+        sock.settimeout(self.wait)
         try:
             part = fn(n)
         except socket.timeout:
@@ -472,12 +518,27 @@ class _Handler(BaseHTTPRequestHandler):
             raise Fail(self.site.messages["write" if write else "read"], 403)
         return None
 
+    def _check_program(self, key):
+        """画面でないプログラムからの、鍵の合う頼みか"""
+        name, value = key
+        want, got = value(self.server.app) if callable(value) else value, self.headers.get_all(name) or []
+        browser = any(k.lower() in ("origin", "referer", "cookie") or k.lower().startswith("sec-") for k in self.headers.keys())
+        if browser or len(got) != 1 or not _key_ok(want) or not hmac.compare_digest(got[0].strip().encode("utf-8", "replace"), want.encode("utf-8")):
+            logger.warning("プログラム専用の受け口への頼みを断った")
+            raise Fail(self.site.messages["program"], 403)
+
     def _check_part(self, rest):
         """sandbox_parts の受け口で、隔てたページが隣のファイルを読む頼みか（住所の札は、呼ぶ前に確かめてある）"""
         origins = self.headers.get_all("Origin") or []
         if origins not in ([], ["null"]) or (not origins and (self.headers.get("Sec-Fetch-Site") or "").lower() != "cross-site"):
             return False
         return (self.headers.get("Sec-Fetch-Dest") or "image").lower() in _PART_DEST and _is_part(self.site.types.get(Path(rest).suffix.lower()))
+
+    def _check_open(self):
+        """隔てたページの中のリンクをクリックして、タブで開く頼みか（札は確かめてある）。枠の中（iframe）・fetch・script からは、この形にならない"""
+        want = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+        return self.command == "GET" and self.headers.get("Origin") is None and all(
+            [v.strip().lower() for v in self.headers.get_all(k) or []] == [w] for k, w in want.items())
 
     def _length(self, write):
         sizes = self.headers.get_all("Content-Length") or []
@@ -545,13 +606,17 @@ class _Handler(BaseHTTPRequestHandler):
         found, rest = site.find("GET" if self.command == "HEAD" else self.command, path)
         self._label = found.path if found else self._label
         alive = idle_stop is not None and self.command == "POST" and idle_stop.is_alive_path(path)
-        marked = part = False
+        marked = part = opened = False
         if found and found.sandbox_parts:
             m = _MARK.match(rest)
             if m:
                 rest, marked = rest[m.end():], secrets.compare_digest(m.group(1), site.mark)
             part = marked and self._check_part(rest)
-        other = self._check_origin(write, bool(found and found.local_apps)) if not part and (write or found or path.startswith("/api/")) else None
+            opened = marked and not part and self._check_open()
+        program = found is not None and found.key is not None
+        if program:
+            self._check_program(found.key)
+        other = self._check_origin(write, bool(found and found.local_apps)) if not (part or opened or program) and (write or found or path.startswith("/api/")) else None
         if idle_stop:
             idle_stop.mark_seen()
         if not found and not alive:
@@ -565,7 +630,7 @@ class _Handler(BaseHTTPRequestHandler):
         length = self._length(write)
         if length > ((found.limit if found else None) or site.max_body):
             raise Fail(site.messages["large"], 413)
-        body = _Body(self, length)
+        body = _Body(self, length, found.wait if found else None)
         if alive or found.raw:
             keep, self.rfile = self.rfile, body          # app が自分で読む分も、決めた長さまで
             try:
@@ -593,6 +658,9 @@ class _Handler(BaseHTTPRequestHandler):
             out.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
             if self.headers.get("Origin"):               # フォントと module の JS は、これが無いとブラウザが渡さない
                 out.headers.update({"Access-Control-Allow-Origin": "null", "Vary": "Origin"})
+        elif opened:
+            if not _can_open(out):
+                raise Fail(site.messages["read"], 403)
         elif found.sandbox_parts and not marked and _apart(out):
             ask = self.path.partition("?")
             out = Reply(b"", 302, headers={"Location": "%s~%s/%s" % (found.path[:-1], site.mark, quote(rest)) + ask[1] + ask[2]})
@@ -622,10 +690,25 @@ def _is_part(kind):
     return kind.startswith(("image/", "font/")) or kind in ("text/css", "text/javascript", "application/javascript")
 
 
+def _can_open(reply):
+    """隔てたページからのリンクで開いてよい返事か。script の動く種類は、app と別のページになる sandbox が付いているときだけ"""
+    kind = (reply.type or "").split(";")[0].strip().lower()
+    if isinstance(reply, Reply) and reply.status != 200:         # ほかへ移す返事など
+        return False
+    if kind in ("text/html", "image/svg+xml"):
+        return "allow-same-origin" not in (_sandbox(reply) or ["allow-same-origin"])
+    return kind in ("application/pdf", "text/plain") or kind.startswith("image/")
+
+
+def _sandbox(reply):
+    """返事の CSP の sandbox の語（"sandbox" から始まる並び）。無ければ None"""
+    csp = next((str(v) for k, v in reply.headers.items() if k.lower() == "content-security-policy"), "")
+    return next((w for w in (x.split() for x in csp.lower().split(";")) if w[:1] == ["sandbox"]), None)
+
+
 def _apart(reply):
     """sandbox の CSP で隔てた返事か"""
-    csp = next((str(v) for k, v in reply.headers.items() if k.lower() == "content-security-policy"), "")
-    return any(x.split()[:1] == ["sandbox"] for x in csp.lower().split(";"))
+    return _sandbox(reply) is not None
 
 
 def _local_origin(origin):
@@ -673,10 +756,32 @@ class _Server(ThreadingHTTPServer):
             logger.error("つながりの処理で誤り: %s", _places(e))
 
 
+def _narrower(base, narrow):
+    """base の CSP の、書いた種類だけを狭い並びに置き換える。どの種類でも、もとで許していない物が 1 つでも増えるなら ValueError"""
+    if not isinstance(narrow, dict):
+        raise ValueError("csp_narrow は、種類ごとの並びで書く")
+    new = dict(base)
+    for k, values in narrow.items():
+        if k not in CSP and k not in CSP_MORE:
+            raise ValueError("CSP に無い決まり：%s" % k)
+        if isinstance(values, str) or any(set(v) & set(" ;,\r\n") for v in values) or ("'none'" in values and len(values) > 1):
+            raise ValueError("csp_narrow は、1 つずつの並びで書く（'none' は 1 つだけで）：%s" % k)
+        new[k] = list(values) or ["'none'"]
+
+    def allowed(rules, k):                               # 書いていない種類は、従う先の並びで決まる
+        return set(next(rules[x] for x in (k,) + CSP_NEXT.get(k, ()) + ("default-src",) if x in rules)) - {"'none'"}
+
+    for k in tuple(CSP) + CSP_MORE:
+        wide = allowed(new, k) - allowed(base, k)
+        if wide:
+            raise ValueError("csp_narrow で、もとの CSP より広がる：%s の %s" % (k, " ".join(sorted(wide))))
+    return new
+
+
 class Site:
     def __init__(self, name, version, static, routes, csp=..., port=8000, static_at="/static/", index="index.html", errors=(), max_body=MAX_BODY, types=None,
                  allow_no_origin=False, who=..., on_crash=None, error_body=None, messages=None, home=None, opening="%(app)s を開いています: %(url)s", hidden=False, unknown=False,
-                 title=None, inline_style=True, on_refuse=None):
+                 title=None, inline_style=True, on_refuse=None, csp_narrow=None):
         """static      画面のフォルダ。/ は index、static_at の下がフォルダの中（static_at="/" なら、フォルダがそのまま見える）
         error_body  誤りの返事の形を変える (文, 状態, ほかの欄) → dict。既定 {"error": 文, …}
         messages    断りの文を変える（MESSAGES の鍵）
@@ -686,6 +791,8 @@ class Site:
         self.name, self.version, self.static, self.port, self.index = name, str(version), Path(static), port, index
         if csp is ...:
             raise ValueError("csp を書く：web.CSP_BANG（「!」が動く形）か、None（送らない）か、足し分")
+        if csp is None and csp_narrow is not None:
+            raise ValueError("csp_narrow は、csp と一緒に書く（csp=None は CSP を送らない）")
         if not self.static.is_dir():
             raise ValueError("画面のフォルダが無い")
         self.static_at, self.max_body = "/" + static_at.strip("/") + "/" if static_at.strip("/") else "/", max_body
@@ -717,12 +824,12 @@ class Site:
         self.headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                         "Referrer-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin"}
         if csp is not None:
-            self.headers["Content-Security-Policy"] = self._csp(csp, inline_style)
+            self.headers["Content-Security-Policy"] = self._csp(csp, inline_style, csp_narrow)
         methods = {r.method for r in routes} - {"*"}
         self.handler = type("Handler", (_Handler,), dict({"do_" + m: _Handler._handle for m in methods}, site=self))
 
     @staticmethod
-    def _csp(more, inline_style=True):
+    def _csp(more, inline_style=True, narrow=None):
         out = {k: [x for x in v if inline_style or x != "'unsafe-inline'"] for k, v in CSP.items()}
         for k, values in more.items():
             if k not in CSP and k not in CSP_MORE:
@@ -730,6 +837,8 @@ class Site:
             if isinstance(values, str) or any(set(v) & set(" ;,\r\n") for v in values):
                 raise ValueError("CSP の足し分は、1 つずつの並びで書く：%s" % k)
             out[k] = [v for v in out.get(k, out["default-src"]) if v != "'none'"] + list(values)
+        if narrow is not None:
+            out = _narrower(out, narrow)
         return "; ".join("%s %s" % (k, " ".join(dict.fromkeys(v))) for k, v in out.items())
 
     def find(self, method, path):
@@ -830,14 +939,31 @@ class Site:
                 return p, found
         return None
 
-    def run(self, args, build, on_close=None, busy=None, started=None, home=None, search=True, avoid=()):
+    def _open(self, url, page, port, app):
+        """ブラウザで開く。page の返した道筋は、券が入ることがあるので、どこにも書かない。終了コードを返す"""
+        if page:
+            try:
+                path = page(port, app)
+                if not _path_ok(path):
+                    raise ValueError("page の返した物が、/ で始まる道筋でない")
+            except Exception as e:
+                logger.error("開く住所を作れませんでした: %s", _places(e))
+                print("画面を開けませんでした。もう一度起動してください。", file=sys.stderr, flush=True)
+                return 1
+            url = url[:-1] + path
+        webbrowser.open(url)
+        return 0
+
+    def run(self, args, build, on_close=None, busy=None, started=None, home=None, search=True, avoid=(), page=None, on_stopping=None):
         """起動から終わりまで。終了コードを返す
         build()           app の中身を作って返す（req.app になる）。もう動いているときは呼ばない
         on_close(app)     終わるときの片付け（途中の頼みを待ったあと）
+        on_stopping(app)  止まり始めたとき（途中の頼みを待つ前）に、1 回だけ
         busy(app)         True の間は、画面が閉じていても idle_stop で止めない
         started(app, 口)  待ち受けを始める直前（記録など）
         home              記録の置き場（もう動いている自分の見分け）
-        search=False      次の口を探さない。avoid=(口, …) その口では開かない"""
+        search=False      次の口を探さない。avoid=(口, …) その口では開かない
+        page(口, app)     開く道筋（"/open?t=…"）を返す。もう動いている自分を開くときは、app は None"""
         for stream in (sys.stdout, sys.stderr):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")             # Windows のターミナルでも字が化けないように
@@ -854,9 +980,7 @@ class Site:
                 url = "http://%s:%d/" % (HOST, now[0])
                 logger.info("同じ版がもう動いているので、それを開く port=%d", now[0])
                 print("%s はもう動いています: %s" % (self.title, url), flush=True)
-                if not args.no_open:
-                    webbrowser.open(url)
-                return 0
+                return 0 if args.no_open else self._open(url, page, now[0], None)
             if now and take_over(now[1], now[0]):
                 logger.info("前の版（%s）を終わらせて、入れ替わった", now[1].get("version"))
                 print("前に動いていた %s（%s）を終わらせて、新しく起動します。" % (self.title, now[1].get("version")), flush=True)
@@ -873,7 +997,7 @@ class Site:
             url = "http://%s:%d/" % (HOST, port)
             print(self.opening % {"app": self.title, "url": url}, flush=True)       # start.command は、この 1 行の http://… を読む
             if not args.no_open:
-                t = threading.Timer(0.4, webbrowser.open, args=(url,))
+                t = threading.Timer(0.4, self._open, args=(url, page, port, app))
                 t.daemon = True
                 t.start()
             minutes = getattr(args, "idle_minutes", 0)
@@ -887,6 +1011,11 @@ class Site:
         finally:
             for s in signals:
                 signal.signal(s, signal.SIG_IGN)         # 片付けの途中で、もう一度の合図に止められない
+            if on_stopping and built:
+                try:
+                    on_stopping(app)
+                except BaseException as e:               # sys.exit() でも、終わる手順は続ける
+                    logger.error("止まり始めの関数で誤り: %s", _places(e))
             if httpd:
                 httpd.server_close()
                 httpd.wait_quiet(CLOSE_WAIT)
@@ -896,6 +1025,11 @@ class Site:
             if applog:
                 applog.close()
         return 0
+
+
+def _path_ok(path):
+    """自分の口の中の道筋か（/ で始まり、住所に書ける字だけ）"""
+    return isinstance(path, str) and re.fullmatch(r"/[!-~]*", path) is not None and "\\" not in path
 
 
 def _ports(port, search, avoid):

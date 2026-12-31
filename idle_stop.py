@@ -83,21 +83,25 @@ def wrap(handler_cls):
     class IdleStopHandler(handler_cls):
         def do_HEAD(self):
             mark_seen()
-            return super().do_HEAD()
+            return self._parent("do_HEAD")
 
         def do_GET(self):
             mark_seen()
-            return super().do_GET()
+            return self._parent("do_GET")
 
         def do_POST(self):
             mark_seen()
             if handle_alive(self):
                 return None
-            parent = getattr(super(), "do_POST", None)
-            if parent is None:
-                self.send_error(501, "Unsupported method ('POST')")
+            return self._parent("do_POST")
+
+        def _parent(self, name):
+            """元のハンドラーに渡す。受け口が無ければ、標準の部品と同じ 501"""
+            method = getattr(handler_cls, name, None)
+            if method is None:
+                self.send_error(501, "Unsupported method (%r)" % name[3:])
                 return None
-            return parent()
+            return method(self)
 
     for name in ("do_PUT", "do_DELETE", "do_PATCH", "do_OPTIONS"):
         original = getattr(handler_cls, name, None)
