@@ -36,7 +36,8 @@
   // CSS の vh と、上に固定・上に付いて残る物の場所を、帯の高さ（--app-alive-h）を引いた式に書き換える。
   //   sheets  … 書き換えた CSS の決まり [{style, was, mine}]
   //   places  … 書き換えた要素 {el, attr, was, mine, set: {名前: [前の値, 前の優先, 書いた値]}}
-  var H = "var(--app-alive-h)";
+  // 高さがまだ決まっていない間は 0 とみなす。無いままだと式が無効になって高さが auto になり、中の欄の送った位置が先頭に戻る
+  var H = "var(--app-alive-h, 0px)";
   var html = document.documentElement;
   var sheets = [], places = [], selectors = [], watcher = null, sizes = null, timer = 0, changed = [];
 
@@ -179,17 +180,29 @@
     });
     if (!timer) timer = setTimeout(function () { timer = 0; refresh(false); }, 50);
   }
+  // 測り直す間は元の高さに戻るので、下まで送ってある欄は位置が詰まる。その前の位置を控える
+  function scrolledIn(items) {
+    var out = [];
+    items.forEach(function (item) {
+      [item.el].concat([].slice.call(item.el.querySelectorAll("*"))).forEach(function (el) {
+        if (el.scrollTop || el.scrollLeft) out.push({ el: el, x: el.scrollLeft, y: el.scrollTop });
+      });
+    });
+    return out;
+  }
   function refresh(all) {
     if (!watcher) return;
     watcher.disconnect();
     if (changed.sheet) readSheets();
-    places = places.filter(function (item) {
-      if (item.el === html || !(all || !item.el.isConnected || changed.indexOf(item.el) >= 0)) return true;
-      unplace(item);
-      return false;
-    });
+    var again = places.filter(function (item) { return item.el !== html && (all || !item.el.isConnected || changed.indexOf(item.el) >= 0); });
+    var scrolled = scrolledIn(again);
+    again.forEach(unplace);
+    places = places.filter(function (item) { return again.indexOf(item) < 0; });
     changed = [];
     findPlaces();
+    scrolled.forEach(function (o) {
+      if (o.el.scrollTop !== o.y || o.el.scrollLeft !== o.x) o.el.scrollTo({ left: o.x, top: o.y, behavior: "instant" });
+    });
     watch();
   }
   function onResize() { refresh(true); }
