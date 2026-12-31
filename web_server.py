@@ -30,6 +30,8 @@
 #   csp=web.CSP_BANG                       同じ場所だけ＋data: の画像＋その場の <style>＋「!」の対話の送り先（127.0.0.1:8934）
 #   csp={}                                 「!」の送り先も無い、いちばん固い形
 #   csp={"connect-src": [web.ISSUE_HUB, "http://…"]}   いちばん固い形に足す
+#   inline_style=False                     その場の <style> と style="…" も断る（csp と一緒に書く）。dialog.js・feedback.js など、<style> を足す部品を使う app では使えない
+#   PDF（application/pdf）の返事だけは、frame-ancestors が 'self' になる（自分の画面の枠の中で見せられるように）。関数が自分で CSP を書いた返事は、そのまま
 #   csp=None                               送らない（今まで送っていない app を、動きを変えずに組み替えるとき）
 #
 # 受け口（道筋は字のまま比べる。最後を /* にすると、その下を全部受けて、残りが req.rest に入る）:
@@ -44,6 +46,8 @@
 #   関数の返す物: dict・list・None（{} になる）か Reply(中身, 状態, type=, headers=, download=) か File(場所)
 #   断るとき: raise Fail("文", 状態, ほかの欄=値)。app の例外は errors に渡す（(型, …) なら字は str(e)・番号は e.status（無ければ 400）。
 #   {型: 例外 → Fail の関数} なら、番号と字を app が決める。OSError なども替えられる）
+#   断りと誤りを app の記録に残す: on_refuse=関数 (受け口, 方法, 状態, 文)。受け口は決めた名前（"/api/word/*" など）で、来た道筋・問い合わせの字・
+#     本文は渡さない。受け口の無い道筋は "画面のファイル"、Host の断りは "断り"。文は、app が Fail に書いた字のまま
 #   思わぬ例外: 500 と決まった字を返し、applog.write_crash に、中身を除いて渡す。渡し方を替えるなら on_crash=関数 (例外, 受け口の名前)
 #
 # もう動いている自分の見分け方は、/api/meta の返事（既定。置き場の違う同じ名前の app は、別の物と見る＝開かない・止めない）。
@@ -66,6 +70,7 @@
 #                                          hidden と unknown を両方書くと .env なども出る。app のフォルダでなく、人に見せると決めたフォルダにだけ使う
 #   allow_no_origin=True                   Origin の無い書き込み（ほかのプログラムや curl から）を受ける。ブラウザはいつも付けるので、ふつうは要らない
 #   get(道筋, 関数, local_apps=True)       その受け口だけ、この機械のほかの app の画面（127.0.0.1・localhost のほかの口）からも読ませる
+#   get("/…/*", 関数, sandbox_parts=True)  sandbox の CSP で出した HTML が、隣の画像・CSS・JS・フォントを読めるようにする（下の「sandbox」）
 #   max_body=…・limit=…                    本文の上限（既定 1 MB）
 #
 # 人のフォルダの中の HTML を、script の動く形で開かせるとき：app の画面と同じ口で出さない。同じ口だと、その script が app の受け口
@@ -74,6 +79,16 @@
 #   FILES = web.Site("app_files", APP_VERSION, フォルダ, [], csp=…, static_at="/", hidden=True, unknown=True)     # 名前は app と違う物
 #   def build(): files = FILES.beside(8850); …                 # files.url（"http://127.0.0.1:8850/"）を画面に渡して、リンクの先にする
 #   SITE.run(args, build, on_close=lambda app: files.stop())     # 終わるとき
+#
+# sandbox：1 つの HTML を、app の受け口に触れない形で見せるとき。関数が Content-Security-Policy: sandbox … を付けて返すと、ブラウザは別のページとして扱う。
+# そのままでは隣の画像・CSS・JS も断られるので、受け口に sandbox_parts=True と書く:
+#   web.get("/api/file/*", 関数, sandbox_parts=True)       # 関数は inside(フォルダ, req.rest) の File を返し、.html・.svg に sandbox を付ける
+#   - sandbox を付けた返事は、/api/file/~<札>/… へ開き直す。札は起動ごとに変わる当てられない字。隣のファイルは相対の道筋なので、札を引き継ぐ。
+#     関数の req.rest には、札を入れない。
+#   - 札の付いた住所からの GET だけ、画像・CSS・JS・フォントの返事を渡す。HTML・JSON・PDF・動画と、fetch・枠・リンクでの読み取り、書き込みは断る。
+#   - よそのサイトから読める範囲：札を知らなければ、広がらない。札を知るのは、開いた HTML の中の script だけ。その script が外へ送る（sandbox は、外への
+#     送信を止めない）と、送り先のサイトは、app が終わるまで、この受け口の画像・CSS・JS・フォントを読める。
+#   - / で始まる道筋・../ で受け口の外に出る道筋の隣のファイルは、札を引き継げないので読めない。HTML の中の、隣の HTML へのリンクも断る。
 from __future__ import annotations
 
 import errno
@@ -82,6 +97,8 @@ import http.client
 import json
 import logging
 import os
+import re
+import secrets
 import signal
 import socket
 import socketserver
@@ -137,6 +154,7 @@ MESSAGES = {
     "json": "送られた中身を読めませんでした。画面を再読み込みしてください。",
     "slow": "送られた中身が途中で止まりました。もう一度試してください。",
     "disk": "保存できませんでした。ディスクの空きを確かめてから、もう一度試してください。",
+    "disk_read": "読み込めませんでした。もう一度試してください。",
     "broken": "うまく処理できませんでした。画面を再読み込みして、もう一度試してください。",
 }
 
@@ -211,17 +229,19 @@ def _in_git(base, path):
 
 
 class _Route:
-    def __init__(self, method, path, fn, body="json", limit=None, raw=False, empty=True, check_type=True, local_apps=False):
+    def __init__(self, method, path, fn, body="json", limit=None, raw=False, empty=True, check_type=True, local_apps=False, sandbox_parts=False):
         self.method, self.path, self.fn, self.body, self.limit, self.raw = method.upper(), path, fn, body, limit, raw
-        self.empty, self.check_type, self.local_apps = empty, check_type, local_apps
+        self.empty, self.check_type, self.local_apps, self.sandbox_parts = empty, check_type, local_apps, sandbox_parts
         if not path.startswith("/") or "?" in path or "*" in path.removesuffix("/*"):
             raise ValueError("道筋の書き方が違う：%s" % path)
         if path == "/api/alive":
             raise ValueError("%s は部品が受け持つ" % path)
+        if sandbox_parts and not path.endswith("/*"):
+            raise ValueError("sandbox_parts は、最後が /* の道筋に書く：%s" % path)
 
 
-def get(path, fn, local_apps=False):
-    return _Route("GET", path, fn, local_apps=local_apps)
+def get(path, fn, local_apps=False, sandbox_parts=False):
+    return _Route("GET", path, fn, local_apps=local_apps, sandbox_parts=sandbox_parts)
 
 
 def post(path, fn, body="json", limit=None, empty=True, check_type=True):
@@ -339,19 +359,23 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---- 返す ----
     def send_response_only(self, code, message=None):
-        self._named, self._started = set(), True
+        self._named, self._started, self._pdf = set(), True, False
         super().send_response_only(code, message)
 
     def send_header(self, keyword, value):
         if "\r" in str(value) or "\n" in str(value) or "\r" in keyword or "\n" in keyword:
             raise ValueError("頭の行に改行がある")
         self._named.add(keyword.lower())
+        if keyword.lower() == "content-type":
+            self._pdf = str(value).split(";")[0].strip().lower() == "application/pdf"
         super().send_header(keyword, value)
 
     def end_headers(self):
         """守りの頭の行。app や、ほかの部品（idle_stop・ai_chat_backend）が自分で書いた物があれば、それを使う"""
         for k, v in self.site.headers.items():
             if k.lower() not in self._named:
+                if self._pdf and k.lower() == "content-security-policy":        # 'none' だと、Chrome は自分の画面の枠の中でも PDF を出さない
+                    v = v.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
                 self.send_header(k, v)
         super().end_headers()
 
@@ -448,6 +472,13 @@ class _Handler(BaseHTTPRequestHandler):
             raise Fail(self.site.messages["write" if write else "read"], 403)
         return None
 
+    def _check_part(self, rest):
+        """sandbox_parts の受け口で、隔てたページが隣のファイルを読む頼みか（住所の札は、呼ぶ前に確かめてある）"""
+        origins = self.headers.get_all("Origin") or []
+        if origins not in ([], ["null"]) or (not origins and (self.headers.get("Sec-Fetch-Site") or "").lower() != "cross-site"):
+            return False
+        return (self.headers.get("Sec-Fetch-Dest") or "image").lower() in _PART_DEST and _is_part(self.site.types.get(Path(rest).suffix.lower()))
+
     def _length(self, write):
         sizes = self.headers.get_all("Content-Length") or []
         if self.headers.get("Transfer-Encoding") is not None or len(sizes) > 1 or (sizes and not (sizes[0].strip().isascii() and sizes[0].strip().isdigit())) or (write and not sizes):
@@ -469,7 +500,7 @@ class _Handler(BaseHTTPRequestHandler):
             except _Gone:
                 raise
             except Exception as e:                       # Fail も、app の例外も、思わぬ誤りも
-                reply, close = self.site.refuse(e, self._label), True
+                reply, close = self.site.refuse(e, self._label, self.command), True
             if reply is not None and not self._started:
                 try:
                     self._write(reply, close)
@@ -479,7 +510,7 @@ class _Handler(BaseHTTPRequestHandler):
                     if self._started:
                         raise _Gone() from None
                     close = True
-                    self._write(self.site.refuse(e, self._label), close)
+                    self._write(self.site.refuse(e, self._label, self.command), close)
             if close:
                 self.close_connection = True
                 self._drain()
@@ -512,8 +543,15 @@ class _Handler(BaseHTTPRequestHandler):
         if not path.startswith("/"):
             raise Fail(site.messages["none"], 400)
         found, rest = site.find("GET" if self.command == "HEAD" else self.command, path)
+        self._label = found.path if found else self._label
         alive = idle_stop is not None and self.command == "POST" and idle_stop.is_alive_path(path)
-        other = self._check_origin(write, bool(found and found.local_apps)) if write or found or path.startswith("/api/") else None
+        marked = part = False
+        if found and found.sandbox_parts:
+            m = _MARK.match(rest)
+            if m:
+                rest, marked = rest[m.end():], secrets.compare_digest(m.group(1), site.mark)
+            part = marked and self._check_part(rest)
+        other = self._check_origin(write, bool(found and found.local_apps)) if not part and (write or found or path.startswith("/api/")) else None
         if idle_stop:
             idle_stop.mark_seen()
         if not found and not alive:
@@ -549,6 +587,15 @@ class _Handler(BaseHTTPRequestHandler):
         out = found.fn(req)
         self._drain_left = body.left
         out = out if isinstance(out, (Reply, File)) else Reply(out)
+        if part:
+            if not _is_part(out.type):
+                raise Fail(site.messages["read"], 403)
+            out.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+            if self.headers.get("Origin"):               # フォントと module の JS は、これが無いとブラウザが渡さない
+                out.headers.update({"Access-Control-Allow-Origin": "null", "Vary": "Origin"})
+        elif found.sandbox_parts and not marked and _apart(out):
+            ask = self.path.partition("?")
+            out = Reply(b"", 302, headers={"Location": "%s~%s/%s" % (found.path[:-1], site.mark, quote(rest)) + ask[1] + ask[2]})
         if other is not None:
             out.headers.update({"Access-Control-Allow-Origin": other, "Vary": "Origin"})
         return out, body.left > 0
@@ -563,6 +610,22 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(obj, dict):
             raise Fail(self.site.messages["json"], 400)
         return obj
+
+
+_MARK = re.compile(r"~([0-9a-f]{32})/")
+_PART_DEST = ("image", "style", "script", "font")
+
+
+def _is_part(kind):
+    """画像・CSS・JS・フォントか"""
+    kind = (kind or "").split(";")[0].strip().lower()
+    return kind.startswith(("image/", "font/")) or kind in ("text/css", "text/javascript", "application/javascript")
+
+
+def _apart(reply):
+    """sandbox の CSP で隔てた返事か"""
+    csp = next((str(v) for k, v in reply.headers.items() if k.lower() == "content-security-policy"), "")
+    return any(x.split()[:1] == ["sandbox"] for x in csp.lower().split(";"))
 
 
 def _local_origin(origin):
@@ -612,12 +675,14 @@ class _Server(ThreadingHTTPServer):
 
 class Site:
     def __init__(self, name, version, static, routes, csp=..., port=8000, static_at="/static/", index="index.html", errors=(), max_body=MAX_BODY, types=None,
-                 allow_no_origin=False, who=..., on_crash=None, error_body=None, messages=None, home=None, opening="%(app)s を開いています: %(url)s", hidden=False, unknown=False):
+                 allow_no_origin=False, who=..., on_crash=None, error_body=None, messages=None, home=None, opening="%(app)s を開いています: %(url)s", hidden=False, unknown=False,
+                 title=None, inline_style=True, on_refuse=None):
         """static      画面のフォルダ。/ は index、static_at の下がフォルダの中（static_at="/" なら、フォルダがそのまま見える）
         error_body  誤りの返事の形を変える (文, 状態, ほかの欄) → dict。既定 {"error": 文, …}
         messages    断りの文を変える（MESSAGES の鍵）
         home        記録の置き場。置き場の違う同じ名前の app を見分ける（書かなければ、static の 1 つ上と、run の引数で見分ける）
-        opening     起動したときに出す 1 行（%(app)s・%(url)s）"""
+        title       人に見せる名前（起動・もう動いている・入れ替えの行。既定は name）
+        opening     起動したときに出す 1 行（%(app)s＝title・%(url)s）"""
         self.name, self.version, self.static, self.port, self.index = name, str(version), Path(static), port, index
         if csp is ...:
             raise ValueError("csp を書く：web.CSP_BANG（「!」が動く形）か、None（送らない）か、足し分")
@@ -625,14 +690,16 @@ class Site:
             raise ValueError("画面のフォルダが無い")
         self.static_at, self.max_body = "/" + static_at.strip("/") + "/" if static_at.strip("/") else "/", max_body
         self.allow_no_origin, self.who, self.on_crash, self.opening = allow_no_origin, by_meta if who is ... else who, on_crash, opening
-        self.hidden, self.unknown = hidden, unknown
+        self.hidden, self.unknown, self.title, self.on_refuse = hidden, unknown, title or name, on_refuse
         self.error_body = error_body or (lambda message, status, extra: dict({"error": message}, **extra))
         self.errors = errors if isinstance(errors, dict) else {t: None for t in errors}
         self.types = dict(TYPES, **{k.lower(): v for k, v in (types or {}).items()})
         self.messages = dict(MESSAGES, **(messages or {}))
+        if "disk" in (messages or {}) and "disk_read" not in messages:
+            self.messages["disk_read"] = messages["disk"]                       # disk だけを替えている app の文を、読む頼みにも使う
         self.home, self.parser = home, None
         self.root_id = _mark(home or self.static.parent)
-        self.exact, self.under = {}, []
+        self.exact, self.under, self.mark = {}, [], secrets.token_hex(16)       # mark は、sandbox_parts の住所に入れる札
         routes = list(routes)
         if not any(r.method == "GET" and r.path == "/api/meta" for r in routes):
             routes.append(meta())
@@ -645,16 +712,18 @@ class Site:
             else:
                 self.exact[key] = r
         self.under.sort(key=lambda r: -len(r.path))
+        # Referrer-Policy は same-origin。ほかの場所へは、no-referrer と同じく何も送らない。no-referrer だと、Safari の中身（WebKit）では
+        # 自分の画面の navigator.sendBeacon（文字・空）とふつうの form の Origin が null になり、_check_origin に断られる（2026-12-26 に実測）
         self.headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-                        "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": "same-origin"}
+                        "Referrer-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin"}
         if csp is not None:
-            self.headers["Content-Security-Policy"] = self._csp(csp)
+            self.headers["Content-Security-Policy"] = self._csp(csp, inline_style)
         methods = {r.method for r in routes} - {"*"}
         self.handler = type("Handler", (_Handler,), dict({"do_" + m: _Handler._handle for m in methods}, site=self))
 
     @staticmethod
-    def _csp(more):
-        out = {k: list(v) for k, v in CSP.items()}
+    def _csp(more, inline_style=True):
+        out = {k: [x for x in v if inline_style or x != "'unsafe-inline'"] for k, v in CSP.items()}
         for k, values in more.items():
             if k not in CSP and k not in CSP_MORE:
                 raise ValueError("CSP に無い決まり：%s" % k)
@@ -681,7 +750,7 @@ class Site:
             f = None
         return f if f is not None and (self.unknown or f.suffix.lower() in self.types) else None
 
-    def refuse(self, e, label="断り"):
+    def refuse(self, e, label="断り", method=""):
         """例外を返事にする"""
         for t, make in self.errors.items():
             if isinstance(e, t) and not isinstance(e, Fail):
@@ -695,7 +764,12 @@ class Site:
                 applog.write_crash(Crash, Crash(text), None, where=label)
             else:
                 logger.error(text)
-            e = Fail(self.messages["disk" if isinstance(e, OSError) else "broken"], 500)
+            e = Fail(self.messages[("disk_read" if method in ("GET", "HEAD") else "disk") if isinstance(e, OSError) else "broken"], 500)
+        if self.on_refuse:
+            try:
+                self.on_refuse(label, method, e.status, e.message)
+            except Exception as x:                       # 記録に失敗しても、断りは返す
+                logger.error("on_refuse で誤り: %s", _places(x))
         return Reply(self.error_body(e.message, e.status, e.extra), e.status)
 
     # ---- 起こす ----
@@ -779,13 +853,13 @@ class Site:
             if now and now[1].get("version") == self.version:
                 url = "http://%s:%d/" % (HOST, now[0])
                 logger.info("同じ版がもう動いているので、それを開く port=%d", now[0])
-                print("%s はもう動いています: %s" % (self.name, url), flush=True)
+                print("%s はもう動いています: %s" % (self.title, url), flush=True)
                 if not args.no_open:
                     webbrowser.open(url)
                 return 0
             if now and take_over(now[1], now[0]):
                 logger.info("前の版（%s）を終わらせて、入れ替わった", now[1].get("version"))
-                print("前に動いていた %s（%s）を終わらせて、新しく起動します。" % (self.name, now[1].get("version")), flush=True)
+                print("前に動いていた %s（%s）を終わらせて、新しく起動します。" % (self.title, now[1].get("version")), flush=True)
             app, built = build(), True
             try:
                 httpd = self.server(port, app, **how)
@@ -797,7 +871,7 @@ class Site:
             if started:
                 started(app, port)
             url = "http://%s:%d/" % (HOST, port)
-            print(self.opening % {"app": self.name, "url": url}, flush=True)       # start.command は、この 1 行の http://… を読む
+            print(self.opening % {"app": self.title, "url": url}, flush=True)       # start.command は、この 1 行の http://… を読む
             if not args.no_open:
                 t = threading.Timer(0.4, webbrowser.open, args=(url,))
                 t.daemon = True
